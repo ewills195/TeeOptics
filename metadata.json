@@ -1,0 +1,6 @@
+{
+  "name": "TeeOptics",
+  "description": "Mobile camera computer vision analyzer for baseball hitting off the tee with bat speed, exit velocity, launch angle, automatic swing clipping, slow-motion overlays, HDMI output, and player progress tracking.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
