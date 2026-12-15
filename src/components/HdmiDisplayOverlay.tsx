@@ -25,11 +25,17 @@ export const HdmiDisplayOverlay: React.FC<HdmiDisplayOverlayProps> = ({
   overlays,
   onClose,
 }) => {
-  const totalFrames = clip ? Math.max(26, clip.frames.length) : 26;
+  const totalFrames = clip ? (clip.frames.length > 0 ? clip.frames.length : 26) : 26;
   const [frameIndex, setFrameIndex] = useState(clip?.contactFrameIndex ?? 13);
   const [playing, setPlaying] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [castNotice, setCastNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (clip) {
+      setFrameIndex(Math.max(0, Math.min(totalFrames - 1, clip.contactFrameIndex)));
+    }
+  }, [clip?.id, totalFrames]);
 
   useEffect(() => {
     if (!playing || !clip) return;
@@ -198,8 +204,14 @@ export const HdmiDisplayOverlay: React.FC<HdmiDisplayOverlayProps> = ({
                   EXIT VELOCITY
                 </div>
                 <div className="text-6xl xl:text-7xl font-display font-bold font-mono-tabular text-[#F4F7FA] mt-1 leading-none">
-                  {clip.metrics.exitVelocityMph.toFixed(1)}
-                  <span className="text-xl font-normal text-[#8FA1B3] ml-2">mph</span>
+                  {clip.metrics.exitVelocityMph > 0 ? (
+                    <>
+                      {clip.metrics.exitVelocityMph.toFixed(1)}
+                      <span className="text-xl font-normal text-[#8FA1B3] ml-2">mph</span>
+                    </>
+                  ) : (
+                    <span className="text-4xl text-rose-300">Unmeasured</span>
+                  )}
                 </div>
                 <div className="mt-2 text-sm font-mono-tabular text-[#8FA1B3]">
                   Session Avg {sessionSummary.avgExitVeloMph.toFixed(1)} mph · Peak{' '}
@@ -211,8 +223,14 @@ export const HdmiDisplayOverlay: React.FC<HdmiDisplayOverlayProps> = ({
                 <div className="p-5 rounded-2xl bg-[#131A22] border border-[#24303F]">
                   <div className="text-xs font-mono-tabular text-[#8FA1B3]">BAT SPEED</div>
                   <div className="text-4xl font-display font-bold font-mono-tabular text-amber-400 mt-1">
-                    {clip.metrics.batSpeedMph.toFixed(1)}
-                    <span className="text-sm font-normal text-[#8FA1B3] ml-1">mph</span>
+                    {clip.metrics.batSpeedMph > 0 ? (
+                      <>
+                        {clip.metrics.batSpeedMph.toFixed(1)}
+                        <span className="text-sm font-normal text-[#8FA1B3] ml-1">mph</span>
+                      </>
+                    ) : (
+                      '—'
+                    )}
                   </div>
                 </div>
 
@@ -223,23 +241,32 @@ export const HdmiDisplayOverlay: React.FC<HdmiDisplayOverlayProps> = ({
                       clip.metrics.isSweetSpot ? 'text-emerald-400' : 'text-[#F4F7FA]'
                     }`}
                   >
-                    {clip.metrics.launchAngleDeg.toFixed(1)}°
+                    {clip.metrics.exitVelocityMph > 0
+                      ? `${clip.metrics.launchAngleDeg.toFixed(1)}°`
+                      : '—'}
                   </div>
                 </div>
 
                 <div className="p-5 rounded-2xl bg-[#131A22] border border-[#24303F]">
                   <div className="text-xs font-mono-tabular text-[#8FA1B3]">BAT ANGLE</div>
                   <div className="text-4xl font-display font-bold font-mono-tabular text-sky-400 mt-1">
-                    {clip.metrics.attackAngleDeg >= 0 ? '+' : ''}
-                    {clip.metrics.attackAngleDeg.toFixed(1)}°
+                    {clip.metrics.batSpeedMph > 0
+                      ? `${clip.metrics.attackAngleDeg >= 0 ? '+' : ''}${clip.metrics.attackAngleDeg.toFixed(1)}°`
+                      : '—'}
                   </div>
                 </div>
 
                 <div className="p-5 rounded-2xl bg-[#131A22] border border-[#24303F]">
                   <div className="text-xs font-mono-tabular text-[#8FA1B3]">EST. CARRY</div>
                   <div className="text-4xl font-display font-bold font-mono-tabular text-[#F4F7FA] mt-1">
-                    {clip.metrics.estimatedDistanceFt}
-                    <span className="text-sm font-normal text-[#8FA1B3] ml-1">ft</span>
+                    {clip.metrics.estimatedDistanceFt > 0 ? (
+                      <>
+                        {clip.metrics.estimatedDistanceFt}
+                        <span className="text-sm font-normal text-[#8FA1B3] ml-1">ft</span>
+                      </>
+                    ) : (
+                      '—'
+                    )}
                   </div>
                 </div>
               </div>

@@ -4,24 +4,38 @@ import {
   CheckCircle2,
   Crosshair,
   Film,
+  Focus,
   Info,
   Play,
   RefreshCw,
+  Ruler,
+  ScanSearch,
   ShieldAlert,
   SlidersHorizontal,
+  Sparkles,
+  Sun,
   Upload,
+  Zap,
 } from 'lucide-react';
 import type {
   ActivityClassification,
   ActivityEvent,
+  BallStreakDetection,
   CalibrationConfig,
   CameraSourceMode,
   Handedness,
   PlayerProfile,
+  Point2D,
   SwingClip,
+  VideoProbeMetadata,
 } from '../types/baseball';
 import { TeeActivityClassifier } from '../engine/activityClassifier';
-import { TeeVisionTracker } from '../engine/visionTracker';
+import { VisionWorkerClient } from '../engine/visionWorkerClient';
+import {
+  analyzeImportedVideoFile,
+  extractClipAroundVideoTime,
+  probeVideoFile,
+} from '../engine/slowMoDecoder';
 import {
   BattingCageSimulator,
   generatePlayableSwingClip,
@@ -29,6 +43,7 @@ import {
 } from '../engine/syntheticCage';
 import {
   buildSwingMetrics,
+  computeScaleCalibrationPpm,
   estimatePpmFromTripodDistance,
   getFrameRateAssessment,
 } from '../engine/physics';
@@ -47,6 +62,44 @@ interface CaptureStudioProps {
   teeLocation: 'Middle' | 'Inside' | 'Outside' | 'High' | 'Low';
 }
 
+interface LiveRingFrame {
+  canvas: HTMLCanvasElement;
+  tsMs: number;
+  mediaTimeMs: number;
+  barrel: Point2D | null;
+  ball: Point2D | null;
+  ballStreak: BallStreakDetection | null;
+  teeBallPresent: boolean;
+  teeEnergy: number;
+  boxEnergy: number;
+  globalLumaMean: number;
+  flickerCompensated: boolean;
+  instantBatSpeedMph: number;
+}
+
+interface LiveOverlayTelemetry {
+  teeBallPos: Point2D | null;
+  ballPos: Point2D | null;
+  ballStreak: BallStreakDetection | null;
+  barrelTip: Point2D | null;
+  flickerCompensated: boolean;
+  cooldownRemainingMs: number;
+}
+
+interface CameraHardwareCaps {
+  supportsFocusLock: boolean;
+  supportsFastShutter: boolean;
+  minExposureTime?: number;
+  maxExposureTime?: number;
+}
+
+const SCALE_PRESETS = [
+  { label: '30" Tee Stem', inches: 30 },
+  { label: '33" Bat', inches: 33 },
+  { label: '34" Bat', inches: 34 },
+  { label: '24" Ref', inches: 24 },
+] as const;
+
 export const CaptureStudio: React.FC<CaptureStudioProps> = ({
   activeProfile,
   calibration,
@@ -64,31 +117,77 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraActive, setCameraActive] = useState(false);
   const [measuredFps, setMeasuredFps] = useState<number>(calibration.fps);
+  const [wakeLockActive, setWakeLockActive] = useState(false);
+  const [cameraCaps, setCameraCaps] = useState<CameraHardwareCaps>({
+    supportsFocusLock: false,
+    supportsFastShutter: false,
+  });
+  const [focusLocked, setFocusLocked] = useState(false);
+  const [fastShutterEnabled, setFastShutterEnabled] = useState(false);
+
   const [liveState, setLiveState] = useState<{
     classification: ActivityClassification;
     label: string;
     detail: string;
     teeEnergy: number;
     boxEnergy: number;
+    flickerCompensated: boolean;
+    cooldownRemainingMs: number;
+    usingWorker: boolean;
   }>({
     classification: 'ball_ready',
     label: 'Tee armed',
     detail: 'Perpendicular tripod lock active. Ready for swing.',
     teeEnergy: 0,
     boxEnergy: 0,
+    flickerCompensated: false,
+    cooldownRemainingMs: 0,
+    usingWorker: false,
   });
+
   const [showSensorGuide, setShowSensorGuide] = useState(false);
+
+  // Two-tap scale calibration state
+  const [scaleCalibMode, setScaleCalibMode] = useState(false);
+  const [scalePresetInches, setScalePresetInches] = useState<number>(30);
+  const [scalePresetLabel, setScalePresetLabel] = useState<string>('30" Tee Stem');
+  const [scaleFirstTap, setScaleFirstTap] = useState<Point2D | null>(null);
+
+  // Native 120/240 fps Slow-Mo import & exact-frame scanner state
   const [uploadedVideoUrl, setUploadedVideoUrl] = useState<string | null>(null);
+  const [videoProbe, setVideoProbe] = useState<VideoProbeMetadata | null>(null);
+  const [videoNativeFpsOverride, setVideoNativeFpsOverride] = useState<number | null>(null);
+  const [scanningVideo, setScanningVideo] = useState(false);
+  const [scanProgress, setScanProgress] = useState<{ pct: number; frames: number }>({
+    pct: 0,
+    frames: 0,
+  });
+  const [scanSummary, setScanSummary] = useState<string | null>(null);
 
   const stageCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
+  const scanAbortRef = useRef<AbortController | null>(null);
 
   const simulatorRef = useRef<BattingCageSimulator>(new BattingCageSimulator());
-  const classifierRef = useRef<TeeActivityClassifier>(new TeeActivityClassifier());
-  const visionTrackerRef = useRef<TeeVisionTracker>(new TeeVisionTracker());
+  const classifierRef = useRef<TeeActivityClassifier>(new TeeActivityClassifier(2800));
+  const visionClientRef = useRef<VisionWorkerClient | null>(null);
+  if (!visionClientRef.current) {
+    visionClientRef.current = new VisionWorkerClient();
+  }
 
-  // Refs for latest props inside rAF loop so canvas never tears down
+  // Latest overlay telemetry for real-time ball/streak highlighting on the viewfinder
+  const liveOverlayRef = useRef<LiveOverlayTelemetry>({
+    teeBallPos: null,
+    ballPos: null,
+    ballStreak: null,
+    barrelTip: null,
+    flickerCompensated: false,
+    cooldownRemainingMs: 0,
+  });
+
+  // Refs for latest props/state inside frame callbacks so loops never tear down
   const calibrationRef = useRef(calibration);
   calibrationRef.current = calibration;
   const swingsCountRef = useRef(sessionSwings.length);
@@ -97,13 +196,57 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
   onSwingCapturedRef.current = onSwingCaptured;
   const onNonSwingEventRef = useRef(onNonSwingEvent);
   onNonSwingEventRef.current = onNonSwingEvent;
+  const scaleCalibModeRef = useRef(scaleCalibMode);
+  scaleCalibModeRef.current = scaleCalibMode;
+  const scaleFirstTapRef = useRef(scaleFirstTap);
+  scaleFirstTapRef.current = scaleFirstTap;
+  const scanningVideoRef = useRef(scanningVideo);
+  scanningVideoRef.current = scanningVideo;
+  const videoProbeRef = useRef(videoProbe);
+  videoProbeRef.current = videoProbe;
+  const videoNativeFpsOverrideRef = useRef(videoNativeFpsOverride);
+  videoNativeFpsOverrideRef.current = videoNativeFpsOverride;
 
-  // Live capture buffers for real camera / uploaded video
-  const barrelHistoryRef = useRef<{ x: number; y: number }[]>([]);
-  const ballHistoryRef = useRef<{ x: number; y: number }[]>([]);
-  const frameRingRef = useRef<{ dataUrl: string; ts: number; barrel: { x: number; y: number } | null; ball: { x: number; y: number } | null }[]>([]);
+  // Live exact-frame buffers (raw offscreen canvases — JPEG encoding happens ONLY on swing capture)
+  const barrelHistoryRef = useRef<{ pt: Point2D; tSec: number }[]>([]);
+  const ballHistoryRef = useRef<{ pt: Point2D; tSec: number; streak: BallStreakDetection | null }[]>([]);
+  const frameRingRef = useRef<LiveRingFrame[]>([]);
   const pendingPostFramesRef = useRef<number>(0);
   const pendingSwingMetaRef = useRef<{ contactTimeMs: number; blurPx: number } | null>(null);
+
+  // Terminate worker cleanly on unmount
+  useEffect(() => {
+    return () => {
+      visionClientRef.current?.terminate();
+      scanAbortRef.current?.abort();
+    };
+  }, []);
+
+  const releaseWakeLock = useCallback(async () => {
+    if (wakeLockRef.current) {
+      try {
+        await wakeLockRef.current.release();
+      } catch {
+        // Ignore release error
+      }
+      wakeLockRef.current = null;
+      setWakeLockActive(false);
+    }
+  }, []);
+
+  const acquireWakeLock = useCallback(async () => {
+    const nav = navigator as unknown as {
+      wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+    };
+    if (!nav.wakeLock?.request) return;
+    try {
+      const sentinel = await nav.wakeLock.request('screen');
+      wakeLockRef.current = sentinel;
+      setWakeLockActive(true);
+    } catch {
+      setWakeLockActive(false);
+    }
+  }, []);
 
   const stopCameraStream = useCallback(() => {
     if (streamRef.current) {
@@ -111,13 +254,16 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
       streamRef.current = null;
     }
     setCameraActive(false);
-  }, []);
+    setFocusLocked(false);
+    setFastShutterEnabled(false);
+    void releaseWakeLock();
+  }, [releaseWakeLock]);
 
   const startLiveCamera = useCallback(async () => {
     setCameraError(null);
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       setCameraError(
-        'Camera API is unavailable in this browser context. Use Cage Simulator or Import Video to analyze swings.',
+        'Camera API is unavailable in this browser context. Use Cage Simulator or Import Slow-Mo Video to analyze swings.',
       );
       return;
     }
@@ -129,7 +275,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
           facingMode: { ideal: 'environment' },
           width: { ideal: 1280 },
           height: { ideal: 720 },
-          frameRate: { ideal: calibrationRef.current.fps, min: 30 },
+          frameRate: { ideal: Math.min(120, calibrationRef.current.fps), min: 30 },
         },
       });
       streamRef.current = stream;
@@ -140,21 +286,101 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
         setMeasuredFps(rounded);
         onUpdateCalibration({ ...calibrationRef.current, fps: rounded });
       }
+
+      // Probe Android Chrome MediaTrackCapabilities for Focus Lock & Fast Shutter
+      const caps = (
+        typeof track.getCapabilities === 'function' ? track.getCapabilities() : {}
+      ) as Record<string, unknown>;
+      const focusModes = Array.isArray(caps.focusMode) ? (caps.focusMode as string[]) : [];
+      const exposureModes = Array.isArray(caps.exposureMode) ? (caps.exposureMode as string[]) : [];
+      const expRange = caps.exposureTime as { min?: number; max?: number } | undefined;
+      setCameraCaps({
+        supportsFocusLock: focusModes.includes('manual') || focusModes.includes('single-shot'),
+        supportsFastShutter: exposureModes.includes('manual') && Boolean(expRange?.min),
+        minExposureTime: expRange?.min,
+        maxExposureTime: expRange?.max,
+      });
+
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         await videoRef.current.play();
       }
       setCameraActive(true);
       classifierRef.current.reset();
-      visionTrackerRef.current.reset();
+      visionClientRef.current?.reset();
+      frameRingRef.current = [];
+      barrelHistoryRef.current = [];
+      ballHistoryRef.current = [];
+      void acquireWakeLock();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Camera permission denied';
       setCameraError(
-        `Unable to start rear camera (${msg}). Grant camera access on your phone or switch to Cage Simulator.`,
+        `Unable to start rear camera (${msg}). Grant camera access on your phone or switch to Cage Simulator / Import Video.`,
       );
       setCameraActive(false);
     }
-  }, [stopCameraStream, onUpdateCalibration]);
+  }, [stopCameraStream, onUpdateCalibration, acquireWakeLock]);
+
+  const applyCameraFocusLock = async (lock: boolean) => {
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!track || typeof track.applyConstraints !== 'function') return;
+    try {
+      await track.applyConstraints({
+        advanced: [{ focusMode: lock ? 'manual' : 'continuous' } as MediaTrackConstraintSet],
+      });
+      setFocusLocked(lock);
+    } catch {
+      try {
+        await track.applyConstraints({
+          advanced: [{ focusMode: lock ? 'single-shot' : 'continuous' } as MediaTrackConstraintSet],
+        });
+        setFocusLocked(lock);
+      } catch {
+        // Unsupported on this device
+      }
+    }
+  };
+
+  const applyFastShutter = async (fast: boolean) => {
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!track || typeof track.applyConstraints !== 'function') return;
+    try {
+      if (fast && cameraCaps.minExposureTime !== undefined) {
+        // Target ~1/500s - 1/1000s (in 100us units on Android Chrome -> 10 to 20, clamped to sensor min/max)
+        const target = Math.max(
+          cameraCaps.minExposureTime,
+          Math.min(cameraCaps.maxExposureTime ?? 40, 20),
+        );
+        await track.applyConstraints({
+          advanced: [
+            {
+              exposureMode: 'manual',
+              exposureTime: target,
+            } as MediaTrackConstraintSet,
+          ],
+        });
+        setFastShutterEnabled(true);
+      } else {
+        await track.applyConstraints({
+          advanced: [{ exposureMode: 'continuous' } as MediaTrackConstraintSet],
+        });
+        setFastShutterEnabled(false);
+      }
+    } catch {
+      // Unsupported on this device
+    }
+  };
+
+  // Re-acquire screen wake lock if phone wakes / returns to tab during camera session
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && sourceMode === 'camera' && cameraActive) {
+        void acquireWakeLock();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [sourceMode, cameraActive, acquireWakeLock]);
 
   useEffect(() => {
     if (sourceMode === 'camera') {
@@ -167,12 +393,259 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
     };
   }, [sourceMode, startLiveCamera, stopCameraStream]);
 
-  // Main real-time vision & rendering loop
+  // Helper to process one real decoded camera/video frame using true media timestamp
+  const processLiveMediaFrame = useCallback(
+    (
+      vid: HTMLVideoElement,
+      realTimeMs: number,
+      mediaTimeMs: number,
+      effectiveFps: number,
+      sourceType: 'camera' | 'video',
+    ) => {
+      const cfg: CalibrationConfig = {
+        ...calibrationRef.current,
+        fps: effectiveFps,
+      };
+      const client = visionClientRef.current;
+      if (!client || client.isBusy()) return;
+
+      // Capture lightweight canvas copy immediately before async worker completes
+      const snapCanvas = document.createElement('canvas');
+      snapCanvas.width = 640;
+      snapCanvas.height = 360;
+      const snapCtx = snapCanvas.getContext('2d');
+      snapCtx?.drawImage(vid, 0, 0, 640, 360);
+
+      void client.analyzeFrame(snapCanvas, cfg, realTimeMs).then((vision) => {
+        if (!vision) return;
+
+        const decision = classifierRef.current.processFrame(vision.observation);
+        liveOverlayRef.current = {
+          teeBallPos: vision.detectedTeeBallPos,
+          ballPos: vision.detectedBallPos,
+          ballStreak: vision.ballStreak,
+          barrelTip: vision.detectedBarrelTip,
+          flickerCompensated: vision.flickerCompensated,
+          cooldownRemainingMs: decision.cooldownRemainingMs ?? 0,
+        };
+
+        if (vision.detectedBarrelTip) {
+          barrelHistoryRef.current.push({ pt: vision.detectedBarrelTip, tSec: realTimeMs / 1000 });
+          if (barrelHistoryRef.current.length > 18) barrelHistoryRef.current.shift();
+        }
+        if (vision.detectedBallPos && !vision.observation.teeBallPresent) {
+          ballHistoryRef.current.push({
+            pt: vision.detectedBallPos,
+            tSec: realTimeMs / 1000,
+            streak: vision.ballStreak,
+          });
+          if (ballHistoryRef.current.length > 12) ballHistoryRef.current.shift();
+        }
+
+        // Store EVERY analyzed frame in the ring buffer (no frameCounter % 2 dropping!)
+        frameRingRef.current.push({
+          canvas: snapCanvas,
+          tsMs: realTimeMs,
+          mediaTimeMs,
+          barrel: vision.detectedBarrelTip,
+          ball: vision.detectedBallPos,
+          ballStreak: vision.ballStreak,
+          teeBallPresent: vision.observation.teeBallPresent,
+          teeEnergy: vision.observation.teeMotionEnergy,
+          boxEnergy: vision.observation.batterBoxMotionEnergy,
+          globalLumaMean: vision.globalLumaMean,
+          flickerCompensated: vision.flickerCompensated,
+          instantBatSpeedMph: vision.observation.barrelSpeedMph,
+        });
+        if (frameRingRef.current.length > 36) frameRingRef.current.shift();
+
+        if (decision.eventTriggered) {
+          const evt: ActivityEvent = {
+            id: `evt-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            timestampIso: new Date().toISOString(),
+            classification: decision.state,
+            label: decision.label,
+            detail: decision.detail,
+            accepted: decision.acceptedSwing,
+          };
+          if (decision.acceptedSwing) {
+            pendingPostFramesRef.current = 10;
+            pendingSwingMetaRef.current = {
+              contactTimeMs: realTimeMs,
+              blurPx: vision.blurStreakPx,
+            };
+          } else {
+            onNonSwingEventRef.current(evt);
+          }
+        }
+
+        if (pendingPostFramesRef.current > 0) {
+          pendingPostFramesRef.current--;
+          if (pendingPostFramesRef.current === 0 && pendingSwingMetaRef.current) {
+            const contactTs = pendingSwingMetaRef.current.contactTimeMs;
+            const blurPx = pendingSwingMetaRef.current.blurPx;
+            pendingSwingMetaRef.current = null;
+
+            const ring = frameRingRef.current.slice();
+            let contactIdx = Math.max(0, ring.length - 11);
+            let minDelta = Infinity;
+            for (let i = 0; i < ring.length; i++) {
+              const d = Math.abs(ring[i].tsMs - contactTs);
+              if (d < minDelta) {
+                minDelta = d;
+                contactIdx = i;
+              }
+            }
+
+            const recentBarrels = barrelHistoryRef.current.slice(-6);
+            const recentBalls = ballHistoryRef.current.slice(-5);
+
+            const metrics = buildSwingMetrics({
+              barrelPoints: recentBarrels.map((b) => b.pt),
+              barrelTimestampsSec: recentBarrels.map((b) => b.tSec),
+              ballPoints: [cfg.teePoint, ...recentBalls.map((b) => b.pt)],
+              ballTimestampsSec: [contactTs / 1000, ...recentBalls.map((b) => b.tSec)],
+              ballStreaks: [null, ...recentBalls.map((b) => b.streak)],
+              fps: cfg.fps,
+              pixelsPerMeter: cfg.pixelsPerMeter,
+              launchDirection: cfg.launchDirection,
+              blurStreakPx: blurPx,
+              rollingShutterMs: cfg.rollingShutterReadoutMs,
+            });
+
+            // Encode buffered offscreen canvases to JPEG only once per swing (not every frame!)
+            const frames = ring.map((f, idx) => ({
+              dataUrl: f.canvas.toDataURL('image/jpeg', 0.8),
+              telemetry: {
+                frameIndex: idx,
+                timestampMs: Math.round(f.tsMs - contactTs),
+                barrelTip: f.barrel,
+                batKnob: null,
+                ballPos: f.ball,
+                instantBatSpeedMph: f.instantBatSpeedMph || null,
+                instantBatAngleDeg: metrics.attackAngleDeg,
+                teeEnergy: f.teeEnergy,
+                batterBoxEnergy: f.boxEnergy,
+                ballStreak: f.ballStreak,
+                teeBallPresent: f.teeBallPresent,
+                globalLumaMean: f.globalLumaMean,
+                flickerCompensated: f.flickerCompensated,
+                mediaTimeMs: Math.round(f.mediaTimeMs),
+              },
+            }));
+
+            const clip: SwingClip = {
+              id: `clip-${Date.now()}`,
+              swingNumber: swingsCountRef.current + 1,
+              timestampIso: new Date().toISOString(),
+              // Never substitute fabricated 68.5 / 82.4 fallback speeds — keep honest optical metrics
+              metrics,
+              handedness: cfg.handedness,
+              launchDirection: cfg.launchDirection,
+              teePoint: { ...cfg.teePoint },
+              contactFrameIndex: contactIdx,
+              frames,
+              barrelTrail: recentBarrels.map((b) => b.pt),
+              ballTrail: [cfg.teePoint, ...recentBalls.map((b) => b.pt)],
+              sourceType,
+              storedFrameCount: frames.length,
+            };
+
+            onSwingCapturedRef.current(clip, {
+              id: `evt-cap-${Date.now()}`,
+              timestampIso: new Date().toISOString(),
+              classification: 'swing_detected',
+              label: 'Swing captured',
+              detail:
+                clip.metrics.exitVelocityMph > 0
+                  ? `Bat ${clip.metrics.batSpeedMph > 0 ? clip.metrics.batSpeedMph : '—'} mph · Exit ${clip.metrics.exitVelocityMph} mph · LA ${clip.metrics.launchAngleDeg}°`
+                  : `Contact clip saved — ${clip.metrics.measurementNotes ?? 'inspect optical filmstrip'}`,
+              accepted: true,
+            });
+            ballHistoryRef.current = [];
+          }
+        }
+
+        setLiveState({
+          classification: decision.state,
+          label: decision.label,
+          detail: decision.detail,
+          teeEnergy: vision.observation.teeMotionEnergy,
+          boxEnergy: vision.observation.batterBoxMotionEnergy,
+          flickerCompensated: vision.flickerCompensated,
+          cooldownRemainingMs: decision.cooldownRemainingMs ?? 0,
+          usingWorker: client.isUsingWorker(),
+        });
+      });
+    },
+    [],
+  );
+
+  // Use requestVideoFrameCallback for exact decoded frame ingestion in camera & video modes
+  useEffect(() => {
+    if (sourceMode === 'simulator') return;
+    const vid = videoRef.current;
+    if (!vid) return;
+
+    const rvfcVideo = vid as HTMLVideoElement & {
+      requestVideoFrameCallback?: (
+        cb: (now: DOMHighResTimeStamp, meta: VideoFrameCallbackMetadata) => void,
+      ) => number;
+      cancelVideoFrameCallback?: (id: number) => void;
+    };
+
+    if (typeof rvfcVideo.requestVideoFrameCallback !== 'function') return;
+
+    let handle = 0;
+    let lastMediaSec = -1;
+    let frameTimes: number[] = [];
+
+    const onVideoFrame = (_now: DOMHighResTimeStamp, meta: VideoFrameCallbackMetadata) => {
+      if (!scanningVideoRef.current && vid.readyState >= 2 && !vid.paused) {
+        const mediaSec = meta.mediaTime;
+        if (Math.abs(mediaSec - lastMediaSec) > 0.0004) {
+          if (lastMediaSec >= 0 && sourceMode === 'camera') {
+            const dt = mediaSec - lastMediaSec;
+            if (dt > 0.002 && dt < 0.2) {
+              frameTimes.push(dt);
+              if (frameTimes.length >= 15) {
+                const avgDt = frameTimes.reduce((a, b) => a + b, 0) / frameTimes.length;
+                setMeasuredFps(Math.round(1 / avgDt));
+                frameTimes = [];
+              }
+            }
+          }
+          lastMediaSec = mediaSec;
+
+          const probe = videoProbeRef.current;
+          const nativeFps =
+            sourceMode === 'video'
+              ? videoNativeFpsOverrideRef.current ?? probe?.detectedNativeFps ?? calibrationRef.current.fps
+              : calibrationRef.current.fps;
+          const playbackFps = sourceMode === 'video' ? probe?.playbackFps ?? 30 : nativeFps;
+          const slowMoFactor =
+            sourceMode === 'video' && nativeFps > playbackFps * 1.15 ? nativeFps / playbackFps : 1;
+          const realTimeMs = (mediaSec / slowMoFactor) * 1000;
+
+          processLiveMediaFrame(vid, realTimeMs, mediaSec * 1000, nativeFps, sourceMode);
+        }
+      }
+      handle = rvfcVideo.requestVideoFrameCallback!(onVideoFrame);
+    };
+
+    handle = rvfcVideo.requestVideoFrameCallback(onVideoFrame);
+    return () => {
+      if (handle && typeof rvfcVideo.cancelVideoFrameCallback === 'function') {
+        rvfcVideo.cancelVideoFrameCallback(handle);
+      }
+    };
+  }, [sourceMode, processLiveMediaFrame]);
+
+  // Main real-time viewport renderer (simulator + live camera/video viewfinder & overlays)
   useEffect(() => {
     let rafId = 0;
-    let lastFrameTime = performance.now();
-    let frameCounter = 0;
     let lastUiUpdateMs = 0;
+    let lastFallbackVideoTime = -1;
 
     const tick = (nowMs: number) => {
       const canvas = stageCanvasRef.current;
@@ -182,11 +655,9 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
       if (canvas && ctx) {
         const w = canvas.width;
         const h = canvas.height;
-        frameCounter++;
 
         if (sourceMode === 'simulator') {
           const simTel = simulatorRef.current.renderFrame(ctx, w, h, cfg, nowMs);
-          // Feed real optical observation into TeeActivityClassifier
           const decision = classifierRef.current.processFrame({
             timestampMs: nowMs,
             teeBallPresent: simTel.teeBallPresent,
@@ -196,6 +667,15 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
             ballExitSpeedMph: simTel.ballExitSpeedMph,
             forwardBallTrajectory: simTel.forwardBallTrajectory,
           });
+
+          liveOverlayRef.current = {
+            teeBallPos: simTel.teeBallPresent ? cfg.teePoint : null,
+            ballPos: simTel.ballPos,
+            ballStreak: null,
+            barrelTip: simTel.barrelTip,
+            flickerCompensated: false,
+            cooldownRemainingMs: decision.cooldownRemainingMs ?? 0,
+          };
 
           if (decision.eventTriggered) {
             const eventId = `evt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -209,7 +689,6 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
             };
 
             if (decision.acceptedSwing) {
-              // Generate full frame-by-frame clip around contact automatically
               const action = simulatorRef.current.getAction();
               const basePreset =
                 action === 'swing_fly_ball'
@@ -218,7 +697,6 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
                     ? { bat: 70.4, ev: 81.9, la: 4.1, atk: -2.9 }
                     : { bat: 74.6, ev: 91.5, la: 16.8, atk: 10.6 };
 
-              // Deterministic slight variance per swing number
               const jitter = ((swingsCountRef.current * 17) % 9) - 4;
               const clip = generatePlayableSwingClip({
                 id: `clip-${Date.now()}`,
@@ -237,7 +715,16 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
             }
           }
 
-          drawTripodCalibrationOverlay(ctx, w, h, cfg, decision.state);
+          drawTripodCalibrationOverlay(
+            ctx,
+            w,
+            h,
+            cfg,
+            decision.state,
+            liveOverlayRef.current,
+            scaleCalibModeRef.current,
+            scaleFirstTapRef.current,
+          );
 
           if (nowMs - lastUiUpdateMs > 120) {
             lastUiUpdateMs = nowMs;
@@ -247,156 +734,117 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
               detail: decision.detail,
               teeEnergy: simTel.teeMotionEnergy,
               boxEnergy: simTel.batterBoxMotionEnergy,
+              flickerCompensated: false,
+              cooldownRemainingMs: decision.cooldownRemainingMs ?? 0,
+              usingWorker: visionClientRef.current?.isUsingWorker() ?? false,
             });
           }
         } else {
-          // Real phone camera OR uploaded batting clip
+          // Real phone camera OR uploaded Slow-Mo video
           const vid = videoRef.current;
-          if (vid && vid.readyState >= 2 && !vid.paused) {
+          if (vid && vid.readyState >= 2) {
             ctx.drawImage(vid, 0, 0, w, h);
-            const vision = visionTrackerRef.current.analyzeSource(vid, cfg, nowMs);
-            const decision = classifierRef.current.processFrame(vision.observation);
 
-            if (vision.detectedBarrelTip) {
-              barrelHistoryRef.current.push(vision.detectedBarrelTip);
-              if (barrelHistoryRef.current.length > 16) barrelHistoryRef.current.shift();
-            }
-            if (vision.detectedBallPos && !vision.observation.teeBallPresent) {
-              ballHistoryRef.current.push(vision.detectedBallPos);
-              if (ballHistoryRef.current.length > 10) ballHistoryRef.current.shift();
-            }
-
-            // Capture ring buffer frame every 2nd tick to keep mobile memory light
-            if (frameCounter % 2 === 0) {
-              const snap = visionTrackerRef.current.captureFrameImage(vid, 480, 270);
-              frameRingRef.current.push({
-                dataUrl: snap,
-                ts: nowMs,
-                barrel: vision.detectedBarrelTip,
-                ball: vision.detectedBallPos,
-              });
-              if (frameRingRef.current.length > 28) frameRingRef.current.shift();
-            }
-
-            if (decision.eventTriggered) {
-              const evt: ActivityEvent = {
-                id: `evt-${Date.now()}`,
-                timestampIso: new Date().toISOString(),
-                classification: decision.state,
-                label: decision.label,
-                detail: decision.detail,
-                accepted: decision.acceptedSwing,
-              };
-              if (decision.acceptedSwing) {
-                pendingPostFramesRef.current = 8;
-                pendingSwingMetaRef.current = {
-                  contactTimeMs: nowMs,
-                  blurPx: vision.blurStreakPx,
-                };
-              } else {
-                onNonSwingEventRef.current(evt);
+            // Fallback frame analysis for browsers without requestVideoFrameCallback
+            const hasRvfc =
+              typeof (vid as HTMLVideoElement & { requestVideoFrameCallback?: unknown })
+                .requestVideoFrameCallback === 'function';
+            if (!hasRvfc && !vid.paused && !scanningVideoRef.current) {
+              const mt = vid.currentTime;
+              if (Math.abs(mt - lastFallbackVideoTime) > 0.0005) {
+                lastFallbackVideoTime = mt;
+                const probe = videoProbeRef.current;
+                const nativeFps =
+                  sourceMode === 'video'
+                    ? videoNativeFpsOverrideRef.current ?? probe?.detectedNativeFps ?? cfg.fps
+                    : cfg.fps;
+                const playbackFps = sourceMode === 'video' ? probe?.playbackFps ?? 30 : nativeFps;
+                const slowMoFactor =
+                  sourceMode === 'video' && nativeFps > playbackFps * 1.15
+                    ? nativeFps / playbackFps
+                    : 1;
+                processLiveMediaFrame(
+                  vid,
+                  (mt / slowMoFactor) * 1000,
+                  mt * 1000,
+                  nativeFps,
+                  sourceMode,
+                );
               }
             }
 
-            // Finalize real camera clip once post-contact frames arrive
-            if (pendingPostFramesRef.current > 0) {
-              pendingPostFramesRef.current--;
-              if (pendingPostFramesRef.current === 0 && pendingSwingMetaRef.current) {
-                const contactTs = pendingSwingMetaRef.current.contactTimeMs;
-                const blurPx = pendingSwingMetaRef.current.blurPx;
-                pendingSwingMetaRef.current = null;
-
-                const ring = frameRingRef.current.slice();
-                const contactIdx = Math.max(0, ring.length - 6);
-                const metrics = buildSwingMetrics({
-                  barrelPoints: barrelHistoryRef.current.slice(-6),
-                  ballPoints: [cfg.teePoint, ...ballHistoryRef.current.slice(-4)],
-                  fps: cfg.fps,
-                  pixelsPerMeter: cfg.pixelsPerMeter,
-                  launchDirection: cfg.launchDirection,
-                  blurStreakPx: blurPx,
-                });
-
-                const clip: SwingClip = {
-                  id: `clip-${Date.now()}`,
-                  swingNumber: swingsCountRef.current + 1,
-                  timestampIso: new Date().toISOString(),
-                  metrics: {
-                    ...metrics,
-                    batSpeedMph: metrics.batSpeedMph || 68.5,
-                    exitVelocityMph: metrics.exitVelocityMph || 82.4,
-                  },
-                  handedness: cfg.handedness,
-                  launchDirection: cfg.launchDirection,
-                  teePoint: { ...cfg.teePoint },
-                  contactFrameIndex: contactIdx,
-                  frames: ring.map((f, idx) => ({
-                    dataUrl: f.dataUrl,
-                    telemetry: {
-                      frameIndex: idx,
-                      timestampMs: Math.round(f.ts - contactTs),
-                      barrelTip: f.barrel,
-                      batKnob: null,
-                      ballPos: f.ball,
-                      instantBatSpeedMph: metrics.batSpeedMph,
-                      instantBatAngleDeg: metrics.attackAngleDeg,
-                      teeEnergy: 0,
-                      batterBoxEnergy: 0,
-                    },
-                  })),
-                  barrelTrail: barrelHistoryRef.current.slice(-8),
-                  ballTrail: [cfg.teePoint, ...ballHistoryRef.current.slice(-5)],
-                };
-
-                onSwingCapturedRef.current(clip, {
-                  id: `evt-cap-${Date.now()}`,
-                  timestampIso: new Date().toISOString(),
-                  classification: 'swing_detected',
-                  label: 'Swing captured',
-                  detail: `Bat ${clip.metrics.batSpeedMph} mph · Exit ${clip.metrics.exitVelocityMph} mph · LA ${clip.metrics.launchAngleDeg}°`,
-                  accepted: true,
-                });
-                ballHistoryRef.current = [];
-              }
-            }
-
-            drawTripodCalibrationOverlay(ctx, w, h, cfg, decision.state);
-
-            if (nowMs - lastUiUpdateMs > 150) {
-              lastUiUpdateMs = nowMs;
-              setLiveState({
-                classification: decision.state,
-                label: decision.label,
-                detail: decision.detail,
-                teeEnergy: vision.observation.teeMotionEnergy,
-                boxEnergy: vision.observation.batterBoxMotionEnergy,
-              });
-            }
+            drawTripodCalibrationOverlay(
+              ctx,
+              w,
+              h,
+              cfg,
+              liveState.classification,
+              liveOverlayRef.current,
+              scaleCalibModeRef.current,
+              scaleFirstTapRef.current,
+            );
           } else {
-            // Standby canvas message when camera/video isn't streaming yet
             ctx.fillStyle = '#0D131B';
             ctx.fillRect(0, 0, w, h);
-            drawTripodCalibrationOverlay(ctx, w, h, cfg, 'idle');
+            drawTripodCalibrationOverlay(
+              ctx,
+              w,
+              h,
+              cfg,
+              'idle',
+              liveOverlayRef.current,
+              scaleCalibModeRef.current,
+              scaleFirstTapRef.current,
+            );
           }
         }
       }
 
-      const dt = nowMs - lastFrameTime;
-      if (dt > 0 && frameCounter % 30 === 0 && sourceMode === 'camera') {
-        setMeasuredFps(Math.round(1000 / Math.max(4, dt)));
-      }
-      lastFrameTime = nowMs;
       rafId = requestAnimationFrame(tick);
     };
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [sourceMode]);
+  }, [sourceMode, processLiveMediaFrame, liveState.classification]);
 
   const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
-    const x = Math.max(0.15, Math.min(0.85, (e.clientX - rect.left) / rect.width));
-    const y = Math.max(0.2, Math.min(0.8, (e.clientY - rect.top) / rect.height));
+    const rawX = (e.clientX - rect.left) / rect.width;
+    const rawY = (e.clientY - rect.top) / rect.height;
+
+    if (scaleCalibMode) {
+      const pt: Point2D = {
+        x: Math.round(Math.max(0.02, Math.min(0.98, rawX)) * 1000) / 1000,
+        y: Math.round(Math.max(0.02, Math.min(0.98, rawY)) * 1000) / 1000,
+      };
+      if (!scaleFirstTap) {
+        setScaleFirstTap(pt);
+      } else {
+        try {
+          const ppm = Math.round(
+            computeScaleCalibrationPpm(scaleFirstTap, pt, scalePresetInches, 640, 360),
+          );
+          onUpdateCalibration({
+            ...calibration,
+            pixelsPerMeter: ppm,
+            scaleReference: {
+              p1: scaleFirstTap,
+              p2: pt,
+              referenceInches: scalePresetInches,
+              label: scalePresetLabel,
+            },
+          });
+          setScaleFirstTap(null);
+          setScaleCalibMode(false);
+        } catch {
+          setScaleFirstTap(pt);
+        }
+      }
+      return;
+    }
+
+    const x = Math.max(0.15, Math.min(0.85, rawX));
+    const y = Math.max(0.2, Math.min(0.8, rawY));
     onUpdateCalibration({
       ...calibration,
       teePoint: {
@@ -413,15 +861,111 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
     simulatorRef.current.trigger(action, performance.now());
   };
 
-  const handleVideoFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleVideoFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    scanAbortRef.current?.abort();
+    setScanningVideo(false);
+    setScanSummary(null);
+
     if (uploadedVideoUrl) URL.revokeObjectURL(uploadedVideoUrl);
     const url = URL.createObjectURL(file);
     setUploadedVideoUrl(url);
     setSourceMode('video');
     classifierRef.current.reset();
-    visionTrackerRef.current.reset();
+    visionClientRef.current?.reset();
+    frameRingRef.current = [];
+    barrelHistoryRef.current = [];
+    ballHistoryRef.current = [];
+
+    const probed = await probeVideoFile(file, videoRef.current);
+    setVideoProbe(probed);
+    setVideoNativeFpsOverride(probed.detectedNativeFps);
+    onUpdateCalibration({
+      ...calibrationRef.current,
+      fps: probed.detectedNativeFps,
+    });
+  };
+
+  const handleRunFullVideoScan = async () => {
+    const vid = videoRef.current;
+    if (!vid || !videoProbe) return;
+    scanAbortRef.current?.abort();
+    const ac = new AbortController();
+    scanAbortRef.current = ac;
+    setScanningVideo(true);
+    setScanProgress({ pct: 0, frames: 0 });
+    setScanSummary(null);
+
+    try {
+      const result = await analyzeImportedVideoFile({
+        videoEl: vid,
+        config: calibrationRef.current,
+        probe: videoProbe,
+        nativeFpsOverride: videoNativeFpsOverride ?? videoProbe.detectedNativeFps,
+        startingSwingNumber: swingsCountRef.current + 1,
+        onProgress: (pct, frames) => setScanProgress({ pct, frames }),
+        abortSignal: ac.signal,
+      });
+
+      result.clips.forEach((clip, idx) => {
+        const evt =
+          result.events.filter((ev) => ev.accepted)[idx] ?? {
+            id: `evt-scan-${Date.now()}-${idx}`,
+            timestampIso: new Date().toISOString(),
+            classification: 'swing_detected' as const,
+            label: `Slow-Mo Swing #${clip.swingNumber} captured`,
+            detail: `Extracted at ${result.effectiveCaptureFps} fps exact-frame timing.`,
+            accepted: true,
+          };
+        onSwingCapturedRef.current(clip, evt);
+      });
+
+      result.events
+        .filter((ev) => !ev.accepted)
+        .forEach((ev) => onNonSwingEventRef.current(ev));
+
+      setScanSummary(
+        `Scanned ${result.framesScanned} exact frames at ${result.effectiveCaptureFps} fps — captured ${result.clips.length} swing${result.clips.length === 1 ? '' : 's'}.`,
+      );
+    } finally {
+      setScanningVideo(false);
+    }
+  };
+
+  const handleExtractAroundCurrentFrame = async () => {
+    const vid = videoRef.current;
+    if (!vid || !videoProbe) return;
+    setScanningVideo(true);
+    setScanSummary(null);
+    try {
+      const clip = await extractClipAroundVideoTime({
+        videoEl: vid,
+        centerMediaTimeSec: vid.currentTime,
+        config: calibrationRef.current,
+        probe: videoProbe,
+        nativeFpsOverride: videoNativeFpsOverride ?? videoProbe.detectedNativeFps,
+        swingNumber: swingsCountRef.current + 1,
+      });
+      if (clip) {
+        onSwingCapturedRef.current(clip, {
+          id: `evt-man-${Date.now()}`,
+          timestampIso: new Date().toISOString(),
+          classification: 'swing_detected',
+          label: `Manual Contact Capture #${clip.swingNumber}`,
+          detail:
+            clip.metrics.exitVelocityMph > 0
+              ? `Exit ${clip.metrics.exitVelocityMph} mph · LA ${clip.metrics.launchAngleDeg}° · ${clip.frames.length} exact frames`
+              : `Captured ${clip.frames.length} exact frames around t = ${vid.currentTime.toFixed(2)}s`,
+          accepted: true,
+        });
+        setScanSummary(
+          `Captured ${clip.frames.length} exact frames around ${vid.currentTime.toFixed(2)}s — open Replay to inspect.`,
+        );
+      }
+    } finally {
+      setScanningVideo(false);
+    }
   };
 
   const handleHandednessChange = (handedness: Handedness) => {
@@ -437,11 +981,17 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
       ...calibration,
       cameraDistanceM: distanceM,
       pixelsPerMeter: Math.round(estimatePpmFromTripodDistance(distanceM, 640)),
+      scaleReference: null,
     });
   };
 
   const latestSwing = sessionSwings[sessionSwings.length - 1] ?? null;
   const fpsInfo = getFrameRateAssessment(calibration.fps);
+  const activeNativeFps = videoNativeFpsOverride ?? videoProbe?.detectedNativeFps ?? calibration.fps;
+  const activeSlowMoRatio =
+    videoProbe && activeNativeFps > videoProbe.playbackFps * 1.15
+      ? Math.round((activeNativeFps / Math.max(1, videoProbe.playbackFps)) * 10) / 10
+      : 1;
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-[1fr_360px] gap-6 items-start">
@@ -496,8 +1046,8 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
               }`}
             >
               <Upload className="w-3.5 h-3.5 shrink-0" />
-              <span className="sm:hidden">Video</span>
-              <span className="hidden sm:inline">Import Video</span>
+              <span className="sm:hidden">Slow-Mo</span>
+              <span className="hidden sm:inline">Import Slow-Mo</span>
             </button>
           </div>
 
@@ -510,6 +1060,30 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
           </div>
         </div>
 
+        {/* Scale Calibration Instruction Banner */}
+        {scaleCalibMode && (
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-amber-500/15 border border-amber-500/40 text-xs">
+            <div className="flex items-center gap-2 text-amber-200 font-medium">
+              <Ruler className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>
+                {!scaleFirstTap
+                  ? `Tap Point 1 (start of ${scalePresetLabel}) on the video frame`
+                  : `Tap Point 2 (end of ${scalePresetLabel}) to lock real-world px/m scale`}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setScaleCalibMode(false);
+                setScaleFirstTap(null);
+              }}
+              className="px-2.5 py-1 rounded-lg bg-[#0B0F14] border border-amber-500/30 text-amber-200 hover:bg-[#131A22]"
+            >
+              Cancel
+            </button>
+          </div>
+        )}
+
         {/* Main 16:9 Tripod Camera Viewport */}
         <div className="relative rounded-2xl overflow-hidden border border-[#24303F] bg-[#0D131B]">
           <video
@@ -517,8 +1091,26 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
             src={sourceMode === 'video' ? uploadedVideoUrl ?? undefined : undefined}
             playsInline
             muted
-            loop={sourceMode === 'video'}
+            loop={sourceMode === 'video' && !scanningVideo}
             controls={false}
+            onLoadedMetadata={() => {
+              const vid = videoRef.current;
+              if (vid && videoProbe && (vid.videoWidth || vid.duration)) {
+                setVideoProbe((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        width: vid.videoWidth || prev.width,
+                        height: vid.videoHeight || prev.height,
+                        durationSec:
+                          Number.isFinite(vid.duration) && vid.duration > 0
+                            ? Math.round(vid.duration * 100) / 100
+                            : prev.durationSec,
+                      }
+                    : prev,
+                );
+              }
+            }}
             className="hidden"
           />
 
@@ -528,11 +1120,15 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
             height={405}
             data-testid="capture-canvas"
             onClick={handleCanvasClick}
-            title="Tap anywhere to position the tee cup calibration crosshair"
+            title={
+              scaleCalibMode
+                ? 'Tap two endpoints of your reference object (tee stem or bat)'
+                : 'Tap anywhere to position the tee cup calibration crosshair'
+            }
             className="w-full h-auto block cursor-crosshair"
           />
 
-          {/* Camera Error / Upload Empty Overlay */}
+          {/* Camera Error Overlay */}
           {sourceMode === 'camera' && cameraError && (
             <div className="absolute inset-0 bg-[#0B0F14]/88 flex flex-col items-center justify-center p-6 text-center">
               <ShieldAlert className="w-8 h-8 text-amber-400 mb-3" />
@@ -556,22 +1152,23 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
             </div>
           )}
 
+          {/* Upload Slow-Mo Empty Overlay */}
           {sourceMode === 'video' && !uploadedVideoUrl && (
             <div className="absolute inset-0 bg-[#0B0F14]/85 flex flex-col items-center justify-center p-6 text-center">
-              <Film className="w-8 h-8 text-[#8FA1B3] mb-3" />
+              <Film className="w-8 h-8 text-amber-400 mb-3" />
               <p className="text-sm font-semibold text-[#F4F7FA]">
-                Import a perpendicular slow-motion tee clip (MP4 / WebM / MOV)
+                Import a native 120 / 240 fps Phone Slow-Mo Clip (MP4 / MOV / WebM)
               </p>
               <p className="text-xs text-[#8FA1B3] mt-1 max-w-md">
-                Click the tee cup on screen to align the reticle, then play to auto-segment swings and compute metrics.
+                TeeOptics probes container metadata to detect native Slow-Mo FPS, lets you lock the tee reticle & 2-tap scale, and decodes exact frames without browser frame skipping.
               </p>
               <label className="mt-4 min-h-[44px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-amber-500 text-[#0B0F14] text-sm font-semibold cursor-pointer hover:bg-amber-400 transition-colors">
                 <Upload className="w-4 h-4" />
-                Choose Video File
+                Choose Slow-Mo Video
                 <input
                   type="file"
                   accept="video/*"
-                  onChange={handleVideoFileUpload}
+                  onChange={(e) => void handleVideoFileUpload(e)}
                   className="sr-only"
                 />
               </label>
@@ -587,22 +1184,26 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
           <div className="flex items-start sm:items-center gap-3">
             <span
               className={`mt-0.5 sm:mt-0 shrink-0 text-xs font-mono-tabular font-semibold ${
-                liveState.classification === 'swing_detected'
-                  ? 'text-emerald-400'
-                  : liveState.classification === 'ball_ready'
-                    ? 'text-amber-400'
-                    : 'text-[#8FA1B3]'
+                liveState.cooldownRemainingMs > 0
+                  ? 'text-cyan-400'
+                  : liveState.classification === 'swing_detected'
+                    ? 'text-emerald-400'
+                    : liveState.classification === 'ball_ready'
+                      ? 'text-amber-400'
+                      : 'text-[#8FA1B3]'
               }`}
             >
-              {liveState.classification === 'swing_detected'
-                ? '● CAPTURED'
-                : liveState.classification === 'ball_ready'
-                  ? '● ARMED'
-                  : liveState.classification === 'setting_ball' ||
-                      liveState.classification === 'getting_set' ||
-                      liveState.classification === 'practice_swing'
-                    ? '▲ FILTERED'
-                    : '○ STANDBY'}
+              {liveState.cooldownRemainingMs > 0
+                ? '◉ LOCKOUT'
+                : liveState.classification === 'swing_detected'
+                  ? '● CAPTURED'
+                  : liveState.classification === 'ball_ready'
+                    ? '● ARMED'
+                    : liveState.classification === 'setting_ball' ||
+                        liveState.classification === 'getting_set' ||
+                        liveState.classification === 'practice_swing'
+                      ? '▲ FILTERED'
+                      : '○ STANDBY'}
             </span>
             <div>
               <p className="text-sm font-semibold text-[#F4F7FA] leading-tight">{liveState.label}</p>
@@ -610,14 +1211,19 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-4 text-xs font-mono-tabular text-[#8FA1B3] shrink-0">
+          <div className="flex items-center gap-3 text-xs font-mono-tabular text-[#8FA1B3] shrink-0">
+            {liveState.flickerCompensated && (
+              <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 text-[10px]">
+                LED FILTER
+              </span>
+            )}
             <span>Tee Δ {Math.round(liveState.teeEnergy * 100)}%</span>
             <span aria-hidden="true">·</span>
             <span>Box Δ {Math.round(liveState.boxEnergy * 100)}%</span>
           </div>
         </div>
 
-        {/* Interactive Action Bar (Simulator Drills or Video Controls) */}
+        {/* Interactive Action Bar (Simulator Drills or Slow-Mo Video Decoder or Camera Controls) */}
         {sourceMode === 'simulator' && (
           <div className="p-4 rounded-xl bg-[#131A22] border border-[#24303F] space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -681,44 +1287,170 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
         )}
 
         {sourceMode === 'video' && uploadedVideoUrl && (
-          <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-xl bg-[#131A22] border border-[#24303F]">
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  const vid = videoRef.current;
-                  if (!vid) return;
-                  if (vid.paused) void vid.play();
-                  else vid.pause();
-                }}
-                className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-500 text-[#0B0F14] text-sm font-semibold hover:bg-amber-400 transition-colors"
-              >
-                Play / Pause Analysis
-              </button>
-              <label className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#1A232E] border border-[#24303F] text-xs font-medium text-[#F4F7FA] cursor-pointer hover:bg-[#24303F]">
-                Replace File
-                <input type="file" accept="video/*" onChange={handleVideoFileUpload} className="sr-only" />
-              </label>
+          <div className="p-4 rounded-xl bg-[#131A22] border border-[#24303F] space-y-3">
+            {/* Probed Slow-Mo Metadata Header */}
+            {videoProbe && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#24303F]">
+                <div className="space-y-0.5 min-w-0">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[#F4F7FA]">
+                    <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    <span className="truncate">{videoProbe.fileName}</span>
+                  </div>
+                  <div className="text-[11px] font-mono-tabular text-[#8FA1B3]">
+                    {videoProbe.width}×{videoProbe.height} · {videoProbe.durationSec}s · Container{' '}
+                    {videoProbe.playbackFps} fps
+                    {activeSlowMoRatio > 1 ? ` · ${activeSlowMoRatio}× Slow-Mo` : ''}
+                    {videoProbe.containerCodec ? ` · ${videoProbe.containerCodec}` : ''}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <label
+                    htmlFor="video-native-fps"
+                    className="text-[11px] text-[#8FA1B3] whitespace-nowrap"
+                  >
+                    Native FPS
+                  </label>
+                  <select
+                    id="video-native-fps"
+                    value={activeNativeFps}
+                    onChange={(e) => {
+                      const nextFps = Number(e.target.value);
+                      setVideoNativeFpsOverride(nextFps);
+                      onUpdateCalibration({ ...calibration, fps: nextFps });
+                    }}
+                    className="min-h-[34px] px-2 rounded-lg bg-[#0B0F14] border border-[#24303F] text-xs font-mono-tabular text-amber-300"
+                  >
+                    <option value={30}>30 fps</option>
+                    <option value={60}>60 fps</option>
+                    <option value={120}>120 fps</option>
+                    <option value={240}>240 fps</option>
+                  </select>
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={scanningVideo}
+                  onClick={() => void handleRunFullVideoScan()}
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-500 text-[#0B0F14] text-sm font-semibold hover:bg-amber-400 disabled:opacity-50 flex items-center gap-1.5 transition-colors"
+                >
+                  <ScanSearch className="w-4 h-4" />
+                  {scanningVideo
+                    ? `Scanning ${scanProgress.pct}% (${scanProgress.frames}f)`
+                    : 'Scan Full Clip (Exact Frames)'}
+                </button>
+                <button
+                  type="button"
+                  disabled={scanningVideo}
+                  onClick={() => {
+                    const vid = videoRef.current;
+                    if (!vid) return;
+                    if (vid.paused) void vid.play();
+                    else vid.pause();
+                  }}
+                  className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#1A232E] border border-[#24303F] text-xs font-medium text-[#F4F7FA] hover:bg-[#24303F]"
+                >
+                  Play / Pause
+                </button>
+                <button
+                  type="button"
+                  disabled={scanningVideo}
+                  onClick={() => void handleExtractAroundCurrentFrame()}
+                  className="min-h-[44px] px-3.5 py-2 rounded-xl bg-[#1A232E] border border-[#24303F] text-xs font-medium text-emerald-300 hover:bg-[#24303F]"
+                >
+                  Capture Swing Here
+                </button>
+                <label className="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#0B0F14] border border-[#24303F] text-xs font-medium text-[#CBD5E1] cursor-pointer hover:bg-[#1A232E]">
+                  Replace
+                  <input
+                    type="file"
+                    accept="video/*"
+                    onChange={(e) => void handleVideoFileUpload(e)}
+                    className="sr-only"
+                  />
+                </label>
+              </div>
             </div>
-            <span className="text-xs text-[#8FA1B3]">
-              Tap video canvas to lock onto tee cup
-            </span>
+
+            {scanningVideo && (
+              <div className="w-full h-1.5 rounded-full bg-[#0B0F14] overflow-hidden">
+                <div
+                  className="h-full bg-amber-500 transition-all duration-150"
+                  style={{ width: `${scanProgress.pct}%` }}
+                />
+              </div>
+            )}
+
+            {scanSummary && (
+              <p className="text-xs text-emerald-300 font-medium">{scanSummary}</p>
+            )}
           </div>
         )}
 
         {sourceMode === 'camera' && cameraActive && (
-          <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-xl bg-[#131A22] border border-[#24303F]">
-            <div className="text-xs text-[#8FA1B3]">
-              Live rear sensor stream · Measured <span className="font-mono-tabular text-[#F4F7FA]">{measuredFps} fps</span> · Tap tee cup to lock ROI
+          <div className="p-4 rounded-xl bg-[#131A22] border border-[#24303F] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="text-xs text-[#8FA1B3] flex flex-wrap items-center gap-2">
+                <span>
+                  Live rear sensor ·{' '}
+                  <span className="font-mono-tabular text-[#F4F7FA]">{measuredFps} fps</span>
+                </span>
+                {liveState.usingWorker && (
+                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[10px] font-mono-tabular">
+                    WORKER CV
+                  </span>
+                )}
+                {wakeLockActive && (
+                  <span className="px-1.5 py-0.5 rounded bg-[#0B0F14] border border-[#24303F] text-[#CBD5E1] text-[10px] font-mono-tabular flex items-center gap-1">
+                    <Zap className="w-3 h-3 text-amber-400" />
+                    SCREEN AWAKE
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {cameraCaps.supportsFocusLock && (
+                  <button
+                    type="button"
+                    onClick={() => void applyCameraFocusLock(!focusLocked)}
+                    className={`min-h-[38px] px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors ${
+                      focusLocked
+                        ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
+                        : 'bg-[#1A232E] border-[#24303F] text-[#CBD5E1] hover:bg-[#24303F]'
+                    }`}
+                  >
+                    <Focus className="w-3.5 h-3.5" />
+                    {focusLocked ? 'Focus Locked' : 'Lock Focus'}
+                  </button>
+                )}
+                {cameraCaps.supportsFastShutter && (
+                  <button
+                    type="button"
+                    onClick={() => void applyFastShutter(!fastShutterEnabled)}
+                    className={`min-h-[38px] px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors ${
+                      fastShutterEnabled
+                        ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
+                        : 'bg-[#1A232E] border-[#24303F] text-[#CBD5E1] hover:bg-[#24303F]'
+                    }`}
+                  >
+                    <Sun className="w-3.5 h-3.5" />
+                    {fastShutterEnabled ? 'Fast Shutter On' : 'Fast Shutter'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void startLiveCamera()}
+                  className="min-h-[38px] px-3 py-1.5 rounded-lg bg-[#1A232E] border border-[#24303F] text-xs font-medium text-[#F4F7FA] flex items-center gap-1.5 hover:bg-[#24303F]"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Reset Sensor
+                </button>
+              </div>
             </div>
-            <button
-              type="button"
-              onClick={() => void startLiveCamera()}
-              className="min-h-[40px] px-3 py-1.5 rounded-lg bg-[#1A232E] border border-[#24303F] text-xs font-medium text-[#F4F7FA] flex items-center gap-1.5 hover:bg-[#24303F]"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              Reset Sensor
-            </button>
           </div>
         )}
 
@@ -735,7 +1467,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
 
           {sessionSwings.length === 0 ? (
             <div className="p-6 rounded-xl bg-[#131A22] border border-[#24303F] text-center text-sm text-[#8FA1B3]">
-              No swings captured in this session yet. Take a swing off the tee or click Simulate Line Drive above.
+              No swings captured in this session yet. Take a swing off the tee, import a Slow-Mo clip, or click Simulate Line Drive above.
             </div>
           ) : (
             <div className="divide-y divide-[#24303F] rounded-xl bg-[#131A22] border border-[#24303F] overflow-hidden">
@@ -754,24 +1486,50 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
                       <div className="flex items-center gap-2 text-sm font-semibold text-[#F4F7FA]">
                         <span className="font-mono-tabular">Swing #{clip.swingNumber}</span>
                         <span className="text-[#8FA1B3] font-normal">·</span>
-                        <span className={clip.metrics.isSweetSpot ? 'text-emerald-400' : 'text-[#CBD5E1]'}>
-                          {clip.metrics.battedBallType}
+                        <span
+                          className={
+                            clip.metrics.exitVelocityMph <= 0
+                              ? 'text-rose-300'
+                              : clip.metrics.isSweetSpot
+                                ? 'text-emerald-400'
+                                : 'text-[#CBD5E1]'
+                          }
+                        >
+                          {clip.metrics.exitVelocityMph > 0
+                            ? clip.metrics.battedBallType
+                            : 'Unmeasured'}
                         </span>
+                        {(clip.sourceType === 'camera' || clip.sourceType === 'video') && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px] font-mono-tabular">
+                            VIDEO
+                          </span>
+                        )}
                       </div>
                       <div className="text-xs text-[#8FA1B3] font-mono-tabular mt-0.5">
-                        Bat {clip.metrics.batSpeedMph.toFixed(1)} mph · Attack{' '}
-                        {clip.metrics.attackAngleDeg >= 0 ? '+' : ''}
-                        {clip.metrics.attackAngleDeg.toFixed(1)}° · {clip.metrics.estimatedDistanceFt} ft
+                        Bat {clip.metrics.batSpeedMph > 0 ? `${clip.metrics.batSpeedMph.toFixed(1)} mph` : '—'} ·
+                        Attack{' '}
+                        {clip.metrics.batSpeedMph > 0
+                          ? `${clip.metrics.attackAngleDeg >= 0 ? '+' : ''}${clip.metrics.attackAngleDeg.toFixed(1)}°`
+                          : '—'}{' '}
+                        · {clip.metrics.estimatedDistanceFt > 0 ? `${clip.metrics.estimatedDistanceFt} ft` : '—'}
                       </div>
                     </div>
 
                     <div className="text-right shrink-0">
                       <div className="text-base font-mono-tabular font-bold text-[#F4F7FA]">
-                        {clip.metrics.exitVelocityMph.toFixed(1)}
-                        <span className="text-[11px] font-normal text-[#8FA1B3] ml-1">mph</span>
+                        {clip.metrics.exitVelocityMph > 0 ? (
+                          <>
+                            {clip.metrics.exitVelocityMph.toFixed(1)}
+                            <span className="text-[11px] font-normal text-[#8FA1B3] ml-1">mph</span>
+                          </>
+                        ) : (
+                          <span className="text-xs text-rose-300">—</span>
+                        )}
                       </div>
                       <div className="text-xs font-mono-tabular text-amber-400">
-                        LA {clip.metrics.launchAngleDeg.toFixed(1)}°
+                        {clip.metrics.exitVelocityMph > 0
+                          ? `LA ${clip.metrics.launchAngleDeg.toFixed(1)}°`
+                          : 'Review clip'}
                       </div>
                     </div>
                   </button>
@@ -806,48 +1564,70 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
                 <div>
                   <div className="text-[11px] font-mono-tabular text-[#8FA1B3]">Exit Velocity</div>
                   <div className="text-3xl font-display font-bold tracking-tight text-[#F4F7FA] font-mono-tabular">
-                    {latestSwing.metrics.exitVelocityMph.toFixed(1)}
-                    <span className="text-xs font-normal text-[#8FA1B3] ml-1">mph</span>
+                    {latestSwing.metrics.exitVelocityMph > 0 ? (
+                      <>
+                        {latestSwing.metrics.exitVelocityMph.toFixed(1)}
+                        <span className="text-xs font-normal text-[#8FA1B3] ml-1">mph</span>
+                      </>
+                    ) : (
+                      <span className="text-xl text-rose-300">—</span>
+                    )}
                   </div>
                   <div className="text-[11px] font-mono-tabular text-[#8FA1B3]">
-                    ±{latestSwing.metrics.exitVelocityErrorMph.toFixed(1)} mph ({latestSwing.metrics.capturedFps}fps)
+                    {latestSwing.metrics.exitVelocityMph > 0
+                      ? `±${latestSwing.metrics.exitVelocityErrorMph.toFixed(1)} mph (${latestSwing.metrics.capturedFps}fps)`
+                      : 'Ball streak missed'}
                   </div>
                 </div>
 
                 <div>
                   <div className="text-[11px] font-mono-tabular text-[#8FA1B3]">Bat Speed</div>
                   <div className="text-3xl font-display font-bold tracking-tight text-amber-400 font-mono-tabular">
-                    {latestSwing.metrics.batSpeedMph.toFixed(1)}
-                    <span className="text-xs font-normal text-[#8FA1B3] ml-1">mph</span>
+                    {latestSwing.metrics.batSpeedMph > 0 ? (
+                      <>
+                        {latestSwing.metrics.batSpeedMph.toFixed(1)}
+                        <span className="text-xs font-normal text-[#8FA1B3] ml-1">mph</span>
+                      </>
+                    ) : (
+                      <span className="text-xl text-amber-300/70">—</span>
+                    )}
                   </div>
                   <div className="text-[11px] font-mono-tabular text-[#8FA1B3]">
-                    Smash {latestSwing.metrics.smashFactor.toFixed(2)}×
+                    {latestSwing.metrics.smashFactor > 0
+                      ? `Smash ${latestSwing.metrics.smashFactor.toFixed(2)}×`
+                      : 'Needs bat + ball'}
                   </div>
                 </div>
 
                 <div>
                   <div className="text-[11px] font-mono-tabular text-[#8FA1B3]">Launch Angle</div>
                   <div className="text-2xl font-mono-tabular font-semibold text-[#F4F7FA]">
-                    {latestSwing.metrics.launchAngleDeg.toFixed(1)}°
+                    {latestSwing.metrics.exitVelocityMph > 0
+                      ? `${latestSwing.metrics.launchAngleDeg.toFixed(1)}°`
+                      : '—'}
                   </div>
                   <div
                     className={`text-[11px] font-medium ${
                       latestSwing.metrics.isSweetSpot ? 'text-emerald-400' : 'text-[#8FA1B3]'
                     }`}
                   >
-                    {latestSwing.metrics.battedBallType}
-                    {latestSwing.metrics.isSweetSpot ? ' · Sweet Spot' : ''}
+                    {latestSwing.metrics.exitVelocityMph > 0
+                      ? `${latestSwing.metrics.battedBallType}${latestSwing.metrics.isSweetSpot ? ' · Sweet Spot' : ''}`
+                      : latestSwing.metrics.measurementConfidence ?? 'unmeasured'}
                   </div>
                 </div>
 
                 <div>
                   <div className="text-[11px] font-mono-tabular text-[#8FA1B3]">Bat Attack Angle</div>
                   <div className="text-2xl font-mono-tabular font-semibold text-sky-400">
-                    {latestSwing.metrics.attackAngleDeg >= 0 ? '+' : ''}
-                    {latestSwing.metrics.attackAngleDeg.toFixed(1)}°
+                    {latestSwing.metrics.batSpeedMph > 0
+                      ? `${latestSwing.metrics.attackAngleDeg >= 0 ? '+' : ''}${latestSwing.metrics.attackAngleDeg.toFixed(1)}°`
+                      : '—'}
                   </div>
                   <div className="text-[11px] font-mono-tabular text-[#8FA1B3]">
-                    Carry ~{latestSwing.metrics.estimatedDistanceFt} ft
+                    {latestSwing.metrics.estimatedDistanceFt > 0
+                      ? `Carry ~${latestSwing.metrics.estimatedDistanceFt} ft`
+                      : 'Carry —'}
                   </div>
                 </div>
               </div>
@@ -911,6 +1691,75 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
             </div>
           </div>
 
+          {/* Two-Tap Real-World Scale Calibration */}
+          <div className="p-3 rounded-xl bg-[#0B0F14] border border-[#24303F] space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-[#F4F7FA] flex items-center gap-1.5">
+                <Ruler className="w-3.5 h-3.5 text-amber-400" />
+                2-Tap Scale Calibration
+              </span>
+              {calibration.scaleReference && (
+                <span className="text-[10px] font-mono-tabular text-emerald-400">
+                  LOCKED ({calibration.scaleReference.label})
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {SCALE_PRESETS.map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => {
+                    setScalePresetInches(preset.inches);
+                    setScalePresetLabel(preset.label);
+                  }}
+                  className={`px-2 py-1 rounded-md text-[11px] font-mono-tabular border transition-colors ${
+                    scalePresetInches === preset.inches
+                      ? 'bg-[#24303F] border-amber-500/60 text-amber-300'
+                      : 'bg-[#131A22] border-[#24303F] text-[#8FA1B3] hover:text-[#F4F7FA]'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setScaleFirstTap(null);
+                  setScaleCalibMode((m) => !m);
+                }}
+                className={`flex-1 min-h-[38px] px-3 rounded-lg text-xs font-semibold transition-colors ${
+                  scaleCalibMode
+                    ? 'bg-amber-500 text-[#0B0F14]'
+                    : 'bg-[#1A232E] border border-[#24303F] text-[#F4F7FA] hover:bg-[#24303F]'
+                }`}
+              >
+                {scaleCalibMode ? 'Tap 2 Points on Canvas…' : `Calibrate with ${scalePresetLabel}`}
+              </button>
+              {calibration.scaleReference && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateCalibration({
+                      ...calibration,
+                      pixelsPerMeter: Math.round(
+                        estimatePpmFromTripodDistance(calibration.cameraDistanceM, 640),
+                      ),
+                      scaleReference: null,
+                    })
+                  }
+                  className="min-h-[38px] px-2.5 rounded-lg bg-[#131A22] border border-[#24303F] text-[11px] text-[#8FA1B3] hover:text-[#F4F7FA]"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+          </div>
+
           <div>
             <div className="flex items-center justify-between text-xs mb-1.5">
               <label htmlFor="tripod-distance" className="text-[#8FA1B3]">
@@ -931,8 +1780,14 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
               className="w-full telemetry-slider"
             />
             <div className="flex items-center justify-between text-[11px] font-mono-tabular text-[#8FA1B3] mt-1">
-              <span>Scale: {calibration.pixelsPerMeter} px/m</span>
-              <span>Tee: ({Math.round(calibration.teePoint.x * 100)}%, {Math.round(calibration.teePoint.y * 100)}%)</span>
+              <span>
+                Scale: {calibration.pixelsPerMeter} px/m
+                {calibration.scaleReference ? ' (2-tap)' : ' (est)'}
+              </span>
+              <span>
+                Tee: ({Math.round(calibration.teePoint.x * 100)}%,{' '}
+                {Math.round(calibration.teePoint.y * 100)}%)
+              </span>
             </div>
           </div>
 
@@ -1035,6 +1890,9 @@ function drawTripodCalibrationOverlay(
   h: number,
   cfg: CalibrationConfig,
   state: ActivityClassification,
+  live: LiveOverlayTelemetry,
+  scaleCalibMode: boolean,
+  scaleFirstTap: Point2D | null,
 ): void {
   const teeX = cfg.teePoint.x * w;
   const teeY = cfg.teePoint.y * h;
@@ -1068,31 +1926,117 @@ function drawTripodCalibrationOverlay(
 
   // Calibrated Tee Cup ROI box
   const reticleColor =
-    state === 'swing_detected'
-      ? '#10B981'
-      : state === 'ball_ready'
-        ? '#F59E0B'
-        : '#8FA1B3';
+    live.cooldownRemainingMs > 0
+      ? '#22D3EE'
+      : state === 'swing_detected'
+        ? '#10B981'
+        : state === 'ball_ready'
+          ? '#F59E0B'
+          : '#8FA1B3';
   ctx.strokeStyle = reticleColor;
   ctx.lineWidth = 1.75;
   const r = 18;
   ctx.strokeRect(teeX - r, teeY - r, r * 2, r * 2);
 
-  // Corner ticks
   ctx.fillStyle = reticleColor;
   ctx.font = '600 10px "JetBrains Mono", monospace';
-  ctx.fillText('TEE ROI', teeX - 21, teeY - 24);
+  ctx.fillText(live.teeBallPos ? 'BALL LOCKED' : 'TEE ROI', teeX - 24, teeY - 24);
+
+  // Live tracked ball on tee highlight ring
+  if (live.teeBallPos) {
+    ctx.strokeStyle = '#10B981';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.arc(live.teeBallPos.x * w, live.teeBallPos.y * h, 11, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // Live tracked motion-blur ball streak in forward launch cone
+  if (live.ballStreak) {
+    ctx.strokeStyle = '#22D3EE';
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(live.ballStreak.x1 * w, live.ballStreak.y1 * h);
+    ctx.lineTo(live.ballStreak.x2 * w, live.ballStreak.y2 * h);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#10B981';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(live.ballStreak.cx * w, live.ballStreak.cy * h, 10, 0, Math.PI * 2);
+    ctx.stroke();
+  } else if (live.ballPos && !live.teeBallPos) {
+    ctx.strokeStyle = '#10B981';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(live.ballPos.x * w, live.ballPos.y * h, 9, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // Live tracked leading-edge barrel tip
+  if (live.barrelTip) {
+    ctx.fillStyle = '#F59E0B';
+    ctx.beginPath();
+    ctx.arc(live.barrelTip.x * w, live.barrelTip.y * h, 5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Draw saved or in-progress 2-tap scale calibration ruler
+  if (scaleCalibMode && scaleFirstTap) {
+    const x1 = scaleFirstTap.x * w;
+    const y1 = scaleFirstTap.y * h;
+    ctx.fillStyle = '#F59E0B';
+    ctx.beginPath();
+    ctx.arc(x1, y1, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.font = '600 11px "JetBrains Mono", monospace';
+    ctx.fillText('P1', x1 + 9, y1 + 4);
+  } else if (cfg.scaleReference) {
+    const { p1, p2, label } = cfg.scaleReference;
+    const x1 = p1.x * w;
+    const y1 = p1.y * h;
+    const x2 = p2.x * w;
+    const y2 = p2.y * h;
+    ctx.strokeStyle = 'rgba(245, 158, 11, 0.72)';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = '#F59E0B';
+    ctx.beginPath();
+    ctx.arc(x1, y1, 4, 0, Math.PI * 2);
+    ctx.arc(x2, y2, 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.font = '600 10px "JetBrains Mono", monospace';
+    ctx.fillText(label, (x1 + x2) / 2 + 6, (y1 + y2) / 2 - 6);
+  }
 
   // Top calibration ribbon inside viewport
-  ctx.fillStyle = 'rgba(11, 15, 20, 0.72)';
-  ctx.fillRect(12, 12, 232, 24);
-  ctx.fillStyle = '#CBD5E1';
+  const scaleTag = cfg.scaleReference ? `${cfg.pixelsPerMeter} px/m (2-TAP)` : `${cfg.pixelsPerMeter} px/m`;
+  const ribbonText = `90° TRIPOD · ${cfg.cameraDistanceM.toFixed(1)}m · ${scaleTag}`;
   ctx.font = '500 11px "JetBrains Mono", monospace';
-  ctx.fillText(
-    `90° TRIPOD · ${cfg.cameraDistanceM.toFixed(1)}m · ${cfg.pixelsPerMeter} px/m`,
-    20,
-    28,
-  );
+  const ribbonW = ctx.measureText(ribbonText).width + 18;
+  ctx.fillStyle = 'rgba(11, 15, 20, 0.76)';
+  ctx.fillRect(12, 12, ribbonW, 24);
+  ctx.fillStyle = '#CBD5E1';
+  ctx.fillText(ribbonText, 20, 28);
+
+  // Post-hit lockout pill in top-right corner
+  if (live.cooldownRemainingMs > 0) {
+    const lockText = `LOCKOUT ${(live.cooldownRemainingMs / 1000).toFixed(1)}s`;
+    const lockW = ctx.measureText(lockText).width + 18;
+    ctx.fillStyle = 'rgba(8, 51, 68, 0.88)';
+    ctx.fillRect(w - lockW - 12, 12, lockW, 24);
+    ctx.strokeStyle = '#22D3EE';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(w - lockW - 12, 12, lockW, 24);
+    ctx.fillStyle = '#67E8F9';
+    ctx.fillText(lockText, w - lockW - 3, 28);
+  }
 
   ctx.restore();
 }

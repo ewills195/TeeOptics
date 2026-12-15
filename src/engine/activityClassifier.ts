@@ -14,6 +14,8 @@ export interface OpticalFrameObservation {
   ballExitSpeedMph: number;
   /** Whether ball moved consistently in the expected forward launch direction */
   forwardBallTrajectory: boolean;
+  /** Optional confidence (0..1) of an aligned forward motion-blur ball streak */
+  ballStreakConfidence?: number;
 }
 
 export interface ClassifierDecision {
@@ -22,6 +24,8 @@ export interface ClassifierDecision {
   acceptedSwing: boolean;
   label: string;
   detail: string;
+  /** Remaining post-hit lockout time in ms (0 when not in lockout) */
+  cooldownRemainingMs?: number;
 }
 
 /**
@@ -30,6 +34,8 @@ export interface ClassifierDecision {
  *  - Setting a baseball on the tee (hand enters tee ROI, ball transitions absent -> present, low velocity)
  *  - Getting into stance / practice waggles (batter box motion while ball remains stationary on tee)
  *  - Practice swings / check swings (bat moves quickly but ball never departs tee ballistically)
+ * Enforces a 2.8-second post-hit lockout while a swing is analyzed and requires the tee ROI
+ * to stabilize before re-arming.
  */
 export class TeeActivityClassifier {
   private ballReadyFrames = 0;
@@ -41,10 +47,14 @@ export class TeeActivityClassifier {
   private peakRecentBarrelMph = 0;
   private peakBarrelTimestampMs = -10000;
 
-  /** Cooldown after a captured swing so follow-through doesn't double trigger */
-  private readonly swingCooldownMs = 1500;
-  /** Minimum consecutive frames ball must rest on tee before armed */
+  /** Post-hit lockout (2.8s) so follow-through / vibrating tee never double-triggers */
+  private readonly swingCooldownMs: number;
+  /** Minimum consecutive calm frames ball must rest on tee before armed */
   private readonly minArmedFrames = 4;
+
+  constructor(swingCooldownMs = 2800) {
+    this.swingCooldownMs = swingCooldownMs;
+  }
 
   public reset(): void {
     this.ballReadyFrames = 0;
@@ -61,15 +71,38 @@ export class TeeActivityClassifier {
     return this.ballReadyFrames >= this.minArmedFrames;
   }
 
-  public processFrame(obs: OpticalFrameObservation): ClassifierDecision {
-    const inCooldown = obs.timestampMs - this.lastSwingTimestampMs < this.swingCooldownMs;
+  public getCooldownRemainingMs(timestampMs: number): number {
+    const elapsed = timestampMs - this.lastSwingTimestampMs;
+    return elapsed < this.swingCooldownMs ? Math.max(0, Math.round(this.swingCooldownMs - elapsed)) : 0;
+  }
 
-    // Track recent barrel acceleration within a 220ms pre-contact window
-    if (obs.barrelSpeedMph > this.peakRecentBarrelMph || obs.timestampMs - this.peakBarrelTimestampMs > 220) {
-      if (obs.barrelSpeedMph >= 28) {
+  public processFrame(obs: OpticalFrameObservation): ClassifierDecision {
+    const cooldownRemainingMs = this.getCooldownRemainingMs(obs.timestampMs);
+    const inCooldown = cooldownRemainingMs > 0;
+
+    // During post-hit lockout, do not arm or trigger new swings while clip finalizes
+    if (inCooldown) {
+      this.ballReadyFrames = 0;
+      this.stanceMotionFrames = 0;
+      return {
+        state: 'idle',
+        eventTriggered: false,
+        acceptedSwing: false,
+        label: `Analyzing swing (${(cooldownRemainingMs / 1000).toFixed(1)}s lockout)`,
+        detail: 'Post-hit lockout active to prevent follow-through re-triggers.',
+        cooldownRemainingMs,
+      };
+    }
+
+    // Track recent barrel acceleration within a 240ms pre-contact window
+    if (
+      obs.barrelSpeedMph > this.peakRecentBarrelMph ||
+      obs.timestampMs - this.peakBarrelTimestampMs > 240
+    ) {
+      if (obs.barrelSpeedMph >= 26) {
         this.peakRecentBarrelMph = obs.barrelSpeedMph;
         this.peakBarrelTimestampMs = obs.timestampMs;
-      } else if (obs.timestampMs - this.peakBarrelTimestampMs > 220) {
+      } else if (obs.timestampMs - this.peakBarrelTimestampMs > 240) {
         this.peakRecentBarrelMph = 0;
       }
     }
@@ -81,7 +114,10 @@ export class TeeActivityClassifier {
 
     if (obs.teeBallPresent) {
       this.absentFrames = 0;
-      this.ballReadyFrames++;
+      // Only advance arming once the tee cup settles (prevents hand-in-ROI premature arming)
+      if (this.isArmed() || obs.teeMotionEnergy < 0.25) {
+        this.ballReadyFrames++;
+      }
 
       // Transition from placing hand -> stationary ball on tee
       if (this.settingBallActive && this.ballReadyFrames === this.minArmedFrames) {
@@ -93,11 +129,12 @@ export class TeeActivityClassifier {
           acceptedSwing: false,
           label: 'Ball placed on tee',
           detail: 'Low-velocity hand placement detected at tee cup. System armed for swing.',
+          cooldownRemainingMs: 0,
         };
       }
 
       // 2. While ball stays stationary on tee, detect practice swings vs stance waggles
-      if (this.isArmed() && !inCooldown) {
+      if (this.isArmed()) {
         if (obs.barrelSpeedMph >= 38 && obs.teeMotionEnergy < 0.2) {
           if (obs.timestampMs - this.lastNonSwingEventMs > 1200) {
             this.lastNonSwingEventMs = obs.timestampMs;
@@ -107,6 +144,7 @@ export class TeeActivityClassifier {
               acceptedSwing: false,
               label: 'Practice swing ignored',
               detail: `Bat passed through zone (${Math.round(obs.barrelSpeedMph)} mph) without ball departure.`,
+              cooldownRemainingMs: 0,
             };
           }
           return {
@@ -115,6 +153,7 @@ export class TeeActivityClassifier {
             acceptedSwing: false,
             label: 'Practice swing',
             detail: 'Ball remains stationary on tee.',
+            cooldownRemainingMs: 0,
           };
         }
 
@@ -129,6 +168,7 @@ export class TeeActivityClassifier {
               acceptedSwing: false,
               label: 'Stance setup ignored',
               detail: 'Batter box movement / waggle detected while baseball remained still on tee.',
+              cooldownRemainingMs: 0,
             };
           }
           return {
@@ -137,6 +177,7 @@ export class TeeActivityClassifier {
             acceptedSwing: false,
             label: 'Getting set',
             detail: 'Waiting for barrel acceleration into contact zone.',
+            cooldownRemainingMs: 0,
           };
         } else {
           this.stanceMotionFrames = Math.max(0, this.stanceMotionFrames - 1);
@@ -148,6 +189,7 @@ export class TeeActivityClassifier {
           acceptedSwing: false,
           label: 'Tee armed',
           detail: 'Baseball locked on tee cup. Ready for swing.',
+          cooldownRemainingMs: 0,
         };
       }
 
@@ -157,6 +199,7 @@ export class TeeActivityClassifier {
         acceptedSwing: false,
         label: this.settingBallActive ? 'Setting ball' : 'Stabilizing tee',
         detail: 'Confirming stationary baseball on tee.',
+        cooldownRemainingMs: 0,
       };
     }
 
@@ -164,13 +207,15 @@ export class TeeActivityClassifier {
     const wasArmed = this.isArmed();
     this.absentFrames++;
 
-    // Check for genuine high-velocity swing + ballistic departure
+    const hasBarrelTrigger = this.peakRecentBarrelMph >= 28 || obs.barrelSpeedMph >= 28;
+    const hasHighConfidenceStreak = (obs.ballStreakConfidence ?? 0) >= 0.62;
+
+    // Check for genuine high-velocity swing + ballistic departure (centroid or streak)
     if (
       wasArmed &&
-      !inCooldown &&
       obs.forwardBallTrajectory &&
       obs.ballExitSpeedMph >= 28 &&
-      (this.peakRecentBarrelMph >= 28 || obs.barrelSpeedMph >= 28)
+      (hasBarrelTrigger || (hasHighConfidenceStreak && obs.teeMotionEnergy >= 0.14))
     ) {
       this.lastSwingTimestampMs = obs.timestampMs;
       this.ballReadyFrames = 0;
@@ -185,11 +230,12 @@ export class TeeActivityClassifier {
         acceptedSwing: true,
         label: 'Swing captured',
         detail: `Verified contact: barrel ${Math.round(peakBat)} mph, ball departure ${Math.round(obs.ballExitSpeedMph)} mph.`,
+        cooldownRemainingMs: this.swingCooldownMs,
       };
     }
 
     // Ball disappeared slowly (e.g. player picked ball off tee or knocked it adjusting height)
-    if (wasArmed && !inCooldown && this.absentFrames >= 3 && obs.ballExitSpeedMph < 22) {
+    if (wasArmed && this.absentFrames >= 3 && obs.ballExitSpeedMph < 22) {
       this.ballReadyFrames = 0;
       if (obs.timestampMs - this.lastNonSwingEventMs > 1200) {
         this.lastNonSwingEventMs = obs.timestampMs;
@@ -199,6 +245,7 @@ export class TeeActivityClassifier {
           acceptedSwing: false,
           label: 'Ball adjustment ignored',
           detail: 'Ball removed or bumped off tee below swing speed threshold.',
+          cooldownRemainingMs: 0,
         };
       }
     }
@@ -213,6 +260,7 @@ export class TeeActivityClassifier {
       acceptedSwing: false,
       label: this.settingBallActive ? 'Setting ball on tee' : 'Waiting for ball',
       detail: 'Place baseball on the calibrated tee reticle to arm capture.',
+      cooldownRemainingMs: 0,
     };
   }
 }

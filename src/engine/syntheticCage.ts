@@ -672,6 +672,7 @@ export function generatePlayableSwingClip(params: {
     estimatedDistanceFt: estimateCarryDistanceFt(params.targetExitVeloMph, params.launchAngleDeg),
     battedBallType: classifyBattedBall(params.launchAngleDeg),
     isSweetSpot: params.launchAngleDeg >= 8 && params.launchAngleDeg <= 32 && smash >= 1.15,
+    measurementConfidence: 'high' as const,
   };
 
   return {
@@ -686,5 +687,7 @@ export function generatePlayableSwingClip(params: {
     frames,
     barrelTrail,
     ballTrail,
+    sourceType: 'simulator',
+    storedFrameCount: frames.length,
   };
 }
