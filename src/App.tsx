@@ -13,6 +13,7 @@ import {
   savePersistedState,
   type PersistedAppState,
 } from './store/storage';
+import { loadClipFrames, saveClipFrames } from './store/clipStorage';
 import { computeSessionSummary } from './engine/analytics';
 import { CaptureStudio } from './components/CaptureStudio';
 import { ReplayAnalyzer } from './components/ReplayAnalyzer';
@@ -39,6 +40,7 @@ export default function App() {
   const [overlays, setOverlays] = useState<OverlaySettings>(DEFAULT_OVERLAYS);
   const [hdmiOpen, setHdmiOpen] = useState<boolean>(false);
   const [activityEvents, setActivityEvents] = useState<ActivityEvent[]>([]);
+  const [hydratingClipId, setHydratingClipId] = useState<string | null>(null);
 
   // Persist profiles, sessions & calibration on change
   useEffect(() => {
@@ -70,6 +72,40 @@ export default function App() {
     }
     return activeSession;
   }, [inspectedSessionId, profileSessions, activeSession]);
+
+  // Lazily hydrate real video/camera frames from IndexedDB when selected after a page reload
+  useEffect(() => {
+    const swings = activeSession?.swings ?? [];
+    const target =
+      swings.find((s) => s.id === selectedSwingId) ?? swings[swings.length - 1] ?? null;
+    if (
+      !target ||
+      target.frames.length > 0 ||
+      (target.sourceType !== 'camera' && target.sourceType !== 'video')
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    setHydratingClipId(target.id);
+    void loadClipFrames(target.id).then((frames) => {
+      if (cancelled) return;
+      setHydratingClipId((cur) => (cur === target.id ? null : cur));
+      if (!frames || frames.length === 0) return;
+      setAppState((prev) => ({
+        ...prev,
+        sessions: prev.sessions.map((s) => ({
+          ...s,
+          swings: s.swings.map((sw) =>
+            sw.id === target.id ? { ...sw, frames, storedFrameCount: frames.length } : sw,
+          ),
+        })),
+      }));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSession, selectedSwingId]);
 
   const ensureActiveSession = useCallback(
     (
@@ -108,6 +144,12 @@ export default function App() {
     (clip: SwingClip, event: ActivityEvent) => {
       setActivityEvents((prev) => [event, ...prev].slice(0, 30));
       setSelectedSwingId(clip.id);
+      if (
+        (clip.sourceType === 'camera' || clip.sourceType === 'video') &&
+        clip.frames.length > 0
+      ) {
+        void saveClipFrames(clip.id, clip.frames);
+      }
       setAppState((prev) => {
         const { nextState, sessionId } = ensureActiveSession(prev);
         const sessions = nextState.sessions.map((s) =>
@@ -393,6 +435,7 @@ export default function App() {
             overlays={overlays}
             onUpdateOverlays={setOverlays}
             onOpenHdmi={() => setHdmiOpen(true)}
+            hydratingClipId={hydratingClipId}
           />
         )}
 

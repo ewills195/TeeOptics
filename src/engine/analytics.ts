@@ -56,6 +56,10 @@ export function computeSessionSummary(swings: SwingClip[]): SessionSummary {
     };
   }
 
+  const measuredEvSwings = swings.filter((s) => s.metrics.exitVelocityMph > 0);
+  const measuredBatSwings = swings.filter((s) => s.metrics.batSpeedMph > 0);
+  const measuredSmashSwings = swings.filter((s) => s.metrics.smashFactor > 0);
+
   let sumEv = 0;
   let peakEv = 0;
   let sumBat = 0;
@@ -67,44 +71,60 @@ export function computeSessionSummary(swings: SwingClip[]): SessionSummary {
 
   for (const s of swings) {
     const m = s.metrics;
-    sumEv += m.exitVelocityMph;
-    if (m.exitVelocityMph > peakEv) peakEv = m.exitVelocityMph;
-    sumBat += m.batSpeedMph;
-    if (m.batSpeedMph > peakBat) peakBat = m.batSpeedMph;
-    sumLa += m.launchAngleDeg;
-    sumAa += m.attackAngleDeg;
-    sumSmash += m.smashFactor;
-    if (m.isSweetSpot) sweetSpots++;
-    counts[m.battedBallType]++;
+    if (m.exitVelocityMph > 0) {
+      sumEv += m.exitVelocityMph;
+      if (m.exitVelocityMph > peakEv) peakEv = m.exitVelocityMph;
+      sumLa += m.launchAngleDeg;
+      counts[m.battedBallType]++;
+      if (m.isSweetSpot) sweetSpots++;
+    }
+    if (m.batSpeedMph > 0) {
+      sumBat += m.batSpeedMph;
+      if (m.batSpeedMph > peakBat) peakBat = m.batSpeedMph;
+      sumAa += m.attackAngleDeg;
+    }
+    if (m.smashFactor > 0) {
+      sumSmash += m.smashFactor;
+    }
   }
 
   const n = swings.length;
-  const avgEv = round1(sumEv / n);
-  const avgBat = round1(sumBat / n);
-  const avgLa = round1(sumLa / n);
-  const avgAa = round1(sumAa / n);
-  const avgSmash = Math.round((sumSmash / n) * 100) / 100;
-  const sweetSpotPct = Math.round((sweetSpots / n) * 100);
+  const nEv = measuredEvSwings.length;
+  const nBat = measuredBatSwings.length;
+  const nSmash = measuredSmashSwings.length;
+
+  const avgEv = nEv > 0 ? round1(sumEv / nEv) : 0;
+  const avgBat = nBat > 0 ? round1(sumBat / nBat) : 0;
+  const avgLa = nEv > 0 ? round1(sumLa / nEv) : 0;
+  const avgAa = nBat > 0 ? round1(sumAa / nBat) : 0;
+  const avgSmash = nSmash > 0 ? Math.round((sumSmash / nSmash) * 100) / 100 : 0;
+  const sweetSpotPct = nEv > 0 ? Math.round((sweetSpots / nEv) * 100) : 0;
 
   const varianceEv =
-    swings.reduce((acc, s) => acc + Math.pow(s.metrics.exitVelocityMph - avgEv, 2), 0) / n;
+    nEv > 0
+      ? measuredEvSwings.reduce((acc, s) => acc + Math.pow(s.metrics.exitVelocityMph - avgEv, 2), 0) /
+        nEv
+      : 0;
   const exitVeloStdDev = round1(Math.sqrt(varianceEv));
 
-  // Early half vs late half trend comparison
-  const splitIdx = Math.max(1, Math.floor(n / 2));
-  const earlySlice = swings.slice(0, splitIdx);
-  const lateSlice = swings.slice(splitIdx);
+  // Early half vs late half trend comparison (over measured exit-velocity swings)
+  const splitIdx = Math.max(1, Math.floor(nEv / 2));
+  const earlySlice = measuredEvSwings.slice(0, splitIdx);
+  const lateSlice = measuredEvSwings.slice(splitIdx);
 
-  const earlyAvgExitVelo = round1(
-    earlySlice.reduce((a, b) => a + b.metrics.exitVelocityMph, 0) / earlySlice.length,
-  );
+  const earlyAvgExitVelo =
+    earlySlice.length > 0
+      ? round1(earlySlice.reduce((a, b) => a + b.metrics.exitVelocityMph, 0) / earlySlice.length)
+      : 0;
   const lateAvgExitVelo =
     lateSlice.length > 0
       ? round1(lateSlice.reduce((a, b) => a + b.metrics.exitVelocityMph, 0) / lateSlice.length)
       : earlyAvgExitVelo;
 
   const earlyAvgLa =
-    earlySlice.reduce((a, b) => a + b.metrics.launchAngleDeg, 0) / earlySlice.length;
+    earlySlice.length > 0
+      ? earlySlice.reduce((a, b) => a + b.metrics.launchAngleDeg, 0) / earlySlice.length
+      : 0;
   const lateAvgLa =
     lateSlice.length > 0
       ? lateSlice.reduce((a, b) => a + b.metrics.launchAngleDeg, 0) / lateSlice.length

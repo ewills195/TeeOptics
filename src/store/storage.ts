@@ -31,6 +31,8 @@ export const DEFAULT_CALIBRATION: CalibrationConfig = {
   fps: 120,
   launchDirection: 'right',
   ballDiameterM: REGULATION_BASEBALL_DIAMETER_M,
+  scaleReference: null,
+  rollingShutterReadoutMs: 12,
 };
 
 function makeHistoricalSwing(
@@ -60,6 +62,8 @@ function makeHistoricalSwing(
     teePoint: { x: 0.48, y: 0.56 },
     contactFrameIndex: 13,
     frames: [],
+    sourceType: 'historical',
+    storedFrameCount: 0,
     barrelTrail: [
       { x: 0.48 - dir * 0.22, y: 0.62 },
       { x: 0.48 - dir * 0.14, y: 0.6 },
@@ -87,6 +91,8 @@ function makeHistoricalSwing(
       ),
       capturedFps: fps,
       motionBlurCompensated: fps <= 60,
+      measurementConfidence: 'high',
+      magnusLiftIncluded: true,
     },
   };
 }
@@ -248,6 +254,8 @@ export function savePersistedState(state: PersistedAppState): void {
       ...session,
       swings: session.swings.map((swing) => ({
         ...swing,
+        storedFrameCount:
+          swing.frames.length > 0 ? swing.frames.length : swing.storedFrameCount ?? 0,
         frames: [],
       })),
     }));

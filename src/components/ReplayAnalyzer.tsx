@@ -4,9 +4,12 @@ import {
   ChevronRight,
   Download,
   Eye,
+  Film,
   Monitor,
   Pause,
   Play,
+  ShieldCheck,
+  Sparkles,
 } from 'lucide-react';
 import type { OverlaySettings, SwingClip } from '../types/baseball';
 import { ReplayCanvas } from './ReplayCanvas';
@@ -18,9 +21,10 @@ interface ReplayAnalyzerProps {
   overlays: OverlaySettings;
   onUpdateOverlays: (next: OverlaySettings) => void;
   onOpenHdmi: () => void;
+  hydratingClipId?: string | null;
 }
 
-const SPEED_OPTIONS = [0.1, 0.25, 0.5, 1.0] as const;
+const SPEED_OPTIONS = [0.05, 0.1, 0.25, 0.5, 1.0] as const;
 
 export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
   swings,
@@ -29,29 +33,40 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
   overlays,
   onUpdateOverlays,
   onOpenHdmi,
+  hydratingClipId = null,
 }) => {
   const activeClip =
     swings.find((s) => s.id === selectedSwingId) ?? swings[swings.length - 1] ?? null;
 
-  const totalFrames = activeClip ? Math.max(26, activeClip.frames.length) : 26;
+  // Use exact captured frame count when real frames exist — never pad real video clips to 26
+  const totalFrames = activeClip
+    ? activeClip.frames.length > 0
+      ? activeClip.frames.length
+      : 26
+    : 26;
   const [frameIndex, setFrameIndex] = useState<number>(activeClip?.contactFrameIndex ?? 13);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [speed, setSpeed] = useState<number>(0.25);
+  const [showDebugFilmstrip, setShowDebugFilmstrip] = useState<boolean>(true);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // Reset to contact frame when selecting a different swing
+  // Reset to contact frame when selecting a different swing or when frames finish hydrating
   useEffect(() => {
     if (activeClip) {
-      setFrameIndex(activeClip.contactFrameIndex);
+      const clampedContact = Math.max(
+        0,
+        Math.min(Math.max(1, totalFrames) - 1, activeClip.contactFrameIndex),
+      );
+      setFrameIndex(clampedContact);
       setIsPlaying(false);
     }
-  }, [activeClip?.id]);
+  }, [activeClip?.id, totalFrames]);
 
-  // Slow-motion playback timer
+  // Accurate slow-motion playback timer scaled to the clip's captured FPS
   useEffect(() => {
     if (!isPlaying || !activeClip) return;
-    // Base playback at 24 visual frames/sec scaled by selected slow-mo speed
-    const intervalMs = Math.max(28, Math.round(1000 / (24 * speed)));
+    const baseFps = Math.min(60, Math.max(20, activeClip.metrics.capturedFps * 0.5));
+    const intervalMs = Math.max(24, Math.round(1000 / (baseFps * speed)));
     const timer = window.setInterval(() => {
       setFrameIndex((prev) => (prev + 1 >= totalFrames ? 0 : prev + 1));
     }, intervalMs);
@@ -107,9 +122,44 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
   }
 
   const dtMs = Math.round(1000 / Math.max(30, activeClip.metrics.capturedFps));
+  const safeFrameIndex = Math.max(0, Math.min(totalFrames - 1, frameIndex));
   const relativeMs =
-    activeClip.frames[frameIndex]?.telemetry.timestampMs ??
-    (frameIndex - activeClip.contactFrameIndex) * dtMs;
+    activeClip.frames[safeFrameIndex]?.telemetry.timestampMs ??
+    (safeFrameIndex - activeClip.contactFrameIndex) * dtMs;
+
+  const isRealVideo =
+    activeClip.sourceType === 'camera' || activeClip.sourceType === 'video';
+  const hasRealFrames = activeClip.frames.some((f) => Boolean(f.dataUrl));
+  const isHydrating = hydratingClipId === activeClip.id;
+
+  const confidence = activeClip.metrics.measurementConfidence ?? 'high';
+  const confidenceBadge =
+    confidence === 'high'
+      ? { text: 'High Confidence', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' }
+      : confidence === 'medium'
+        ? { text: 'Medium Confidence', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/30' }
+        : confidence === 'low'
+          ? { text: 'Low Confidence', cls: 'bg-orange-500/15 text-orange-300 border-orange-500/30' }
+          : { text: 'Unmeasured', cls: 'bg-rose-500/15 text-rose-300 border-rose-500/30' };
+
+  const sourceBadge =
+    activeClip.sourceType === 'video'
+      ? { text: 'Real Slow-Mo Video', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' }
+      : activeClip.sourceType === 'camera'
+        ? { text: 'Real Camera Video', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' }
+        : activeClip.sourceType === 'simulator'
+          ? { text: 'Cage Simulator', cls: 'bg-sky-500/15 text-sky-300 border-sky-500/30' }
+          : { text: 'Reconstructed Model', cls: 'bg-slate-500/15 text-slate-300 border-slate-500/30' };
+
+  // Build contact-centered optical debug filmstrip indices (t - 2f through t + 4f)
+  const filmstripIndices: number[] = [];
+  if (hasRealFrames) {
+    const startIdx = Math.max(0, activeClip.contactFrameIndex - 2);
+    const endIdx = Math.min(activeClip.frames.length - 1, activeClip.contactFrameIndex + 4);
+    for (let i = startIdx; i <= endIdx; i++) {
+      filmstripIndices.push(i);
+    }
+  }
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-[1fr_340px] gap-6 items-start">
@@ -131,7 +181,10 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
                       : 'bg-[#131A22] text-[#CBD5E1] border-[#24303F] hover:bg-[#1A232E]'
                   }`}
                 >
-                  #{clip.swingNumber} · {clip.metrics.exitVelocityMph.toFixed(0)} mph
+                  #{clip.swingNumber} ·{' '}
+                  {clip.metrics.exitVelocityMph > 0
+                    ? `${clip.metrics.exitVelocityMph.toFixed(0)} mph`
+                    : '—'}
                 </button>
               );
             })}
@@ -147,13 +200,41 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
           </button>
         </div>
 
+        {/* Source Provenance & Confidence Banner */}
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-[#131A22] border border-[#24303F] text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border font-medium ${sourceBadge.cls}`}
+            >
+              <Film className="w-3 h-3" />
+              {sourceBadge.text}
+            </span>
+            <span
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border font-medium ${confidenceBadge.cls}`}
+            >
+              <ShieldCheck className="w-3 h-3" />
+              {confidenceBadge.text}
+            </span>
+            {activeClip.metrics.rollingShutterCorrected && (
+              <span className="px-2 py-0.5 rounded-md bg-[#0B0F14] border border-[#24303F] text-[#8FA1B3] font-mono-tabular">
+                RS-Corrected
+              </span>
+            )}
+          </div>
+          <span className="font-mono-tabular text-[#8FA1B3]">
+            {activeClip.metrics.capturedFps} fps · {totalFrames} frames
+            {isRealVideo && !hasRealFrames && isHydrating ? ' · loading…' : ''}
+          </span>
+        </div>
+
         {/* Canvas Stage */}
         <div className="rounded-2xl overflow-hidden border border-[#24303F] bg-[#0B0F14]">
           <ReplayCanvas
             clip={activeClip}
-            frameIndex={frameIndex}
+            frameIndex={safeFrameIndex}
             overlays={overlays}
             canvasRef={canvasRef}
+            hydratingFrames={isHydrating}
           />
         </div>
 
@@ -163,7 +244,7 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
           <div className="space-y-2">
             <div className="flex items-center justify-between text-xs font-mono-tabular">
               <span className="text-[#8FA1B3]">
-                Frame {frameIndex + 1} / {totalFrames}
+                Frame {safeFrameIndex + 1} / {totalFrames}
               </span>
               <span
                 data-testid="replay-timestamp"
@@ -180,8 +261,8 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
                 type="range"
                 aria-label="Swing frame timeline scrubber"
                 min={0}
-                max={totalFrames - 1}
-                value={frameIndex}
+                max={Math.max(0, totalFrames - 1)}
+                value={safeFrameIndex}
                 onChange={(e) => {
                   setIsPlaying(false);
                   setFrameIndex(Number(e.target.value));
@@ -206,7 +287,9 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
                 type="button"
                 onClick={() => {
                   setIsPlaying(false);
-                  setFrameIndex(activeClip.contactFrameIndex);
+                  setFrameIndex(
+                    Math.max(0, Math.min(totalFrames - 1, activeClip.contactFrameIndex)),
+                  );
                 }}
                 className="font-semibold text-amber-400 hover:text-amber-300 transition-colors"
               >
@@ -272,7 +355,7 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
                   key={sp}
                   type="button"
                   onClick={() => setSpeed(sp)}
-                  className={`min-h-[36px] px-2.5 rounded-lg text-xs font-mono-tabular transition-colors ${
+                  className={`min-h-[36px] px-2 rounded-lg text-xs font-mono-tabular transition-colors ${
                     speed === sp
                       ? 'bg-[#24303F] text-amber-400 font-semibold'
                       : 'text-[#8FA1B3] hover:text-[#F4F7FA]'
@@ -293,6 +376,117 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Optical Debug Contact Filmstrip (for real video/camera clips) */}
+        {hasRealFrames && filmstripIndices.length > 0 && (
+          <section className="p-4 rounded-2xl bg-[#131A22] border border-[#24303F] space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-cyan-400" />
+                <h2 className="text-sm font-semibold text-[#F4F7FA]">
+                  Optical Debug Filmstrip (Contact Window)
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowDebugFilmstrip((v) => !v)}
+                className="text-xs text-[#8FA1B3] hover:text-[#F4F7FA]"
+              >
+                {showDebugFilmstrip ? 'Hide' : 'Show'}
+              </button>
+            </div>
+
+            {showDebugFilmstrip && (
+              <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-7 gap-2">
+                {filmstripIndices.map((idx) => {
+                  const f = activeClip.frames[idx];
+                  const isCurrent = idx === safeFrameIndex;
+                  const isContact = idx === activeClip.contactFrameIndex;
+                  const streak = f.telemetry.ballStreak;
+                  return (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => {
+                        setIsPlaying(false);
+                        setFrameIndex(idx);
+                      }}
+                      className={`group text-left rounded-xl overflow-hidden border transition-all bg-[#0B0F14] ${
+                        isCurrent
+                          ? 'border-amber-400 ring-1 ring-amber-400'
+                          : isContact
+                            ? 'border-emerald-500/70'
+                            : 'border-[#24303F] hover:border-[#3B4C63]'
+                      }`}
+                    >
+                      <div className="relative aspect-video bg-[#0B0F14] overflow-hidden">
+                        {f.dataUrl && (
+                          <img
+                            src={f.dataUrl}
+                            alt={`Frame ${idx + 1}`}
+                            className="w-full h-full object-cover"
+                          />
+                        )}
+                        <svg
+                          viewBox="0 0 100 100"
+                          preserveAspectRatio="none"
+                          className="absolute inset-0 w-full h-full pointer-events-none"
+                        >
+                          {/* Tee reticle marker */}
+                          <circle
+                            cx={activeClip.teePoint.x * 100}
+                            cy={activeClip.teePoint.y * 100}
+                            r="3.2"
+                            fill="none"
+                            stroke="#F59E0B"
+                            strokeWidth="1.4"
+                          />
+                          {/* Detected ball streak */}
+                          {streak && (
+                            <line
+                              x1={streak.x1 * 100}
+                              y1={streak.y1 * 100}
+                              x2={streak.x2 * 100}
+                              y2={streak.y2 * 100}
+                              stroke="#22D3EE"
+                              strokeWidth="2.4"
+                              strokeLinecap="round"
+                            />
+                          )}
+                          {/* Tracked ball dot */}
+                          {f.telemetry.ballPos && (
+                            <circle
+                              cx={f.telemetry.ballPos.x * 100}
+                              cy={f.telemetry.ballPos.y * 100}
+                              r="2.8"
+                              fill="none"
+                              stroke="#10B981"
+                              strokeWidth="1.6"
+                            />
+                          )}
+                        </svg>
+                        {isContact && (
+                          <span className="absolute top-1 left-1 px-1 py-0.5 rounded bg-emerald-500/90 text-[9px] font-mono-tabular font-bold text-[#0B0F14]">
+                            HIT
+                          </span>
+                        )}
+                      </div>
+                      <div className="px-1.5 py-1 text-[10px] font-mono-tabular flex items-center justify-between text-[#CBD5E1]">
+                        <span>
+                          {f.telemetry.timestampMs >= 0 ? '+' : ''}
+                          {f.telemetry.timestampMs}ms
+                        </span>
+                        <span className={streak ? 'text-cyan-400' : 'text-[#64748B]'}>
+                          {streak ? `${Math.round(streak.lengthPx)}px` : f.telemetry.teeBallPresent ? 'TEE' : '—'}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        )}
       </div>
 
       {/* Right Column: Data Overlays & Swing Breakdown */}
@@ -312,32 +506,47 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
             <div className="py-2.5 flex items-baseline justify-between">
               <dt className="text-[#8FA1B3]">Exit Velocity</dt>
               <dd className="font-mono-tabular font-bold text-[#F4F7FA]">
-                {activeClip.metrics.exitVelocityMph.toFixed(1)} mph{' '}
-                <span className="text-xs font-normal text-[#8FA1B3]">
-                  (±{activeClip.metrics.exitVelocityErrorMph.toFixed(1)})
-                </span>
+                {activeClip.metrics.exitVelocityMph > 0 ? (
+                  <>
+                    {activeClip.metrics.exitVelocityMph.toFixed(1)} mph{' '}
+                    <span className="text-xs font-normal text-[#8FA1B3]">
+                      (±{activeClip.metrics.exitVelocityErrorMph.toFixed(1)})
+                    </span>
+                  </>
+                ) : (
+                  <span className="text-rose-300 font-medium">Unmeasured</span>
+                )}
               </dd>
             </div>
             <div className="py-2.5 flex items-baseline justify-between">
               <dt className="text-[#8FA1B3]">Bat Speed</dt>
               <dd className="font-mono-tabular font-bold text-amber-400">
-                {activeClip.metrics.batSpeedMph.toFixed(1)} mph{' '}
-                <span className="text-xs font-normal text-[#8FA1B3]">
-                  (±{activeClip.metrics.batSpeedErrorMph.toFixed(1)})
-                </span>
+                {activeClip.metrics.batSpeedMph > 0 ? (
+                  <>
+                    {activeClip.metrics.batSpeedMph.toFixed(1)} mph{' '}
+                    <span className="text-xs font-normal text-[#8FA1B3]">
+                      (±{activeClip.metrics.batSpeedErrorMph.toFixed(1)})
+                    </span>
+                  </>
+                ) : (
+                  <span className="text-amber-300/80 font-medium">Unmeasured</span>
+                )}
               </dd>
             </div>
             <div className="py-2.5 flex items-baseline justify-between">
               <dt className="text-[#8FA1B3]">Launch Angle</dt>
               <dd className="font-mono-tabular font-semibold text-[#F4F7FA]">
-                {activeClip.metrics.launchAngleDeg.toFixed(1)}° · {activeClip.metrics.battedBallType}
+                {activeClip.metrics.exitVelocityMph > 0
+                  ? `${activeClip.metrics.launchAngleDeg.toFixed(1)}° · ${activeClip.metrics.battedBallType}`
+                  : '—'}
               </dd>
             </div>
             <div className="py-2.5 flex items-baseline justify-between">
               <dt className="text-[#8FA1B3]">Bat / Club Angle</dt>
               <dd className="font-mono-tabular font-semibold text-sky-400">
-                {activeClip.metrics.attackAngleDeg >= 0 ? '+' : ''}
-                {activeClip.metrics.attackAngleDeg.toFixed(1)}°
+                {activeClip.metrics.batSpeedMph > 0
+                  ? `${activeClip.metrics.attackAngleDeg >= 0 ? '+' : ''}${activeClip.metrics.attackAngleDeg.toFixed(1)}°`
+                  : '—'}
               </dd>
             </div>
             <div className="py-2.5 flex items-baseline justify-between">
@@ -347,21 +556,26 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
                   activeClip.metrics.smashFactor >= 1.18 ? 'text-emerald-400' : 'text-[#F4F7FA]'
                 }`}
               >
-                {activeClip.metrics.smashFactor.toFixed(2)}×
+                {activeClip.metrics.smashFactor > 0
+                  ? `${activeClip.metrics.smashFactor.toFixed(2)}×`
+                  : '—'}
               </dd>
             </div>
             <div className="py-2.5 flex items-baseline justify-between">
               <dt className="text-[#8FA1B3]">Estimated Carry</dt>
               <dd className="font-mono-tabular font-semibold text-[#F4F7FA]">
-                {activeClip.metrics.estimatedDistanceFt} ft
+                {activeClip.metrics.estimatedDistanceFt > 0
+                  ? `${activeClip.metrics.estimatedDistanceFt} ft`
+                  : '—'}
               </dd>
             </div>
           </dl>
 
           <p className="text-xs text-[#8FA1B3] leading-relaxed">
-            {activeClip.metrics.motionBlurCompensated
-              ? 'Motion-blur streak compensation applied for ≤60 fps sensor capture.'
-              : 'Direct multi-frame optical centroid tracking with gravity-adjusted launch angle.'}
+            {activeClip.metrics.measurementNotes ||
+              (activeClip.metrics.motionBlurCompensated
+                ? 'Motion-blur streak compensation applied for ≤60 fps sensor capture.'
+                : 'Parabolic multi-frame optical tracking with rolling-shutter and Magnus-lift carry modeling.')}
           </p>
         </section>
 

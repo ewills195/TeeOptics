@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import type { OverlaySettings, SwingClip } from '../types/baseball';
+import type { BallStreakDetection, OverlaySettings, SwingClip } from '../types/baseball';
 import { renderCageFrameAtState } from '../engine/syntheticCage';
 
 interface ReplayCanvasProps {
@@ -9,6 +9,7 @@ interface ReplayCanvasProps {
   className?: string;
   canvasRef?: React.RefObject<HTMLCanvasElement | null>;
   isHdmi?: boolean;
+  hydratingFrames?: boolean;
 }
 
 export const ReplayCanvas: React.FC<ReplayCanvasProps> = ({
@@ -18,12 +19,14 @@ export const ReplayCanvas: React.FC<ReplayCanvasProps> = ({
   className = '',
   canvasRef,
   isHdmi = false,
+  hydratingFrames = false,
 }) => {
   const internalRef = useRef<HTMLCanvasElement | null>(null);
   const activeRef = canvasRef ?? internalRef;
   const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
 
   useEffect(() => {
+    let cancelled = false;
     const canvas = activeRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -31,14 +34,26 @@ export const ReplayCanvas: React.FC<ReplayCanvasProps> = ({
 
     const width = canvas.width;
     const height = canvas.height;
+    const isRealVideoClip = clip.sourceType === 'camera' || clip.sourceType === 'video';
     const totalFrames = clip.frames.length > 0 ? clip.frames.length : 26;
     const safeIdx = Math.max(0, Math.min(totalFrames - 1, frameIndex));
     const frame = clip.frames[safeIdx];
+
+    // Preload immediate neighbor frames into cache so stepping & scrubbing are instantaneous
+    for (const offset of [-1, 1, 2]) {
+      const neighbor = clip.frames[safeIdx + offset];
+      if (neighbor?.dataUrl && !imageCacheRef.current.has(neighbor.dataUrl)) {
+        const pre = new Image();
+        pre.src = neighbor.dataUrl;
+        imageCacheRef.current.set(neighbor.dataUrl, pre);
+      }
+    }
 
     const drawAllOverlays = (
       currentBarrelTip: { x: number; y: number } | null,
       currentBallPos: { x: number; y: number } | null,
       timestampMs: number,
+      ballStreak?: BallStreakDetection | null,
     ) => {
       const teeX = clip.teePoint.x * width;
       const teeY = clip.teePoint.y * height;
@@ -75,7 +90,6 @@ export const ReplayCanvas: React.FC<ReplayCanvasProps> = ({
         });
         ctx.stroke();
 
-        // Barrel trail markers
         clip.barrelTrail.forEach((pt, idx) => {
           ctx.fillStyle = idx === clip.barrelTrail.length - 1 ? '#FDE68A' : '#F59E0B';
           ctx.beginPath();
@@ -86,11 +100,10 @@ export const ReplayCanvas: React.FC<ReplayCanvasProps> = ({
       }
 
       // 3. Attack angle (bat / club angle) protractor at tee contact
-      if (overlays.showAttackAngle) {
+      if (overlays.showAttackAngle && clip.metrics.batSpeedMph > 0) {
         ctx.save();
         const atkRad = (clip.metrics.attackAngleDeg * Math.PI) / 180;
         const lineLen = width * 0.14;
-        // Horizontal reference through tee
         ctx.strokeStyle = 'rgba(244, 247, 250, 0.35)';
         ctx.lineWidth = 1.5;
         ctx.setLineDash([4, 4]);
@@ -100,7 +113,6 @@ export const ReplayCanvas: React.FC<ReplayCanvasProps> = ({
         ctx.stroke();
         ctx.setLineDash([]);
 
-        // Bat plane angle vector entering tee
         const bx1 = teeX - dir * Math.cos(atkRad) * lineLen;
         const by1 = teeY + Math.sin(atkRad) * lineLen;
         ctx.strokeStyle = '#38BDF8';
@@ -110,7 +122,6 @@ export const ReplayCanvas: React.FC<ReplayCanvasProps> = ({
         ctx.lineTo(teeX, teeY);
         ctx.stroke();
 
-        // Label with clean dark scrim positioned clear of the angle line
         const batText = `BAT ${clip.metrics.attackAngleDeg >= 0 ? '+' : ''}${clip.metrics.attackAngleDeg.toFixed(1)}°`;
         ctx.font = `600 ${isHdmi ? 15 : 12}px "JetBrains Mono", monospace`;
         const textW = ctx.measureText(batText).width;
@@ -128,7 +139,7 @@ export const ReplayCanvas: React.FC<ReplayCanvasProps> = ({
       }
 
       // 4. Ball launch angle vector
-      if (overlays.showLaunchVector) {
+      if (overlays.showLaunchVector && clip.metrics.exitVelocityMph > 0) {
         ctx.save();
         const laRad = (clip.metrics.launchAngleDeg * Math.PI) / 180;
         const vecLen = width * 0.32;
@@ -146,7 +157,6 @@ export const ReplayCanvas: React.FC<ReplayCanvasProps> = ({
         ctx.closePath();
         ctx.fill();
 
-        // Actual launch trajectory line
         ctx.strokeStyle = clip.metrics.isSweetSpot ? '#10B981' : '#F59E0B';
         ctx.lineWidth = isHdmi ? 3.5 : 2.5;
         ctx.beginPath();
@@ -154,7 +164,6 @@ export const ReplayCanvas: React.FC<ReplayCanvasProps> = ({
         ctx.lineTo(endX, endY);
         ctx.stroke();
 
-        // Arrowhead
         const headLen = 10;
         const angle = Math.atan2(endY - teeY, endX - teeX);
         ctx.beginPath();
@@ -165,7 +174,6 @@ export const ReplayCanvas: React.FC<ReplayCanvasProps> = ({
         ctx.fillStyle = clip.metrics.isSweetSpot ? '#10B981' : '#F59E0B';
         ctx.fill();
 
-        // Launch angle text label
         ctx.font = `600 ${isHdmi ? 16 : 12}px "JetBrains Mono", monospace`;
         const textX = Math.max(12, Math.min(width - 140, endX - (dir === 1 ? 60 : -10)));
         const textY = Math.max(24, Math.min(height - 20, endY - 10));
@@ -173,7 +181,7 @@ export const ReplayCanvas: React.FC<ReplayCanvasProps> = ({
         ctx.restore();
       }
 
-      // Highlight live frame barrel & ball tracking reticles
+      // Highlight live frame barrel, ball, and detected motion-blur streak segment
       if (currentBarrelTip) {
         ctx.save();
         ctx.strokeStyle = '#F59E0B';
@@ -183,7 +191,24 @@ export const ReplayCanvas: React.FC<ReplayCanvasProps> = ({
         ctx.stroke();
         ctx.restore();
       }
-      if (currentBallPos && safeIdx >= clip.contactFrameIndex) {
+
+      if (ballStreak) {
+        ctx.save();
+        ctx.strokeStyle = '#22D3EE';
+        ctx.lineWidth = isHdmi ? 3.5 : 2.5;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(ballStreak.x1 * width, ballStreak.y1 * height);
+        ctx.lineTo(ballStreak.x2 * width, ballStreak.y2 * height);
+        ctx.stroke();
+
+        ctx.strokeStyle = '#10B981';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(ballStreak.cx * width, ballStreak.cy * height, 10, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      } else if (currentBallPos && safeIdx >= clip.contactFrameIndex) {
         ctx.save();
         ctx.strokeStyle = '#10B981';
         ctx.lineWidth = 2;
@@ -207,10 +232,35 @@ export const ReplayCanvas: React.FC<ReplayCanvasProps> = ({
         const baseY = height - (isHdmi ? 18 : 14);
         const labelY = baseY - (isHdmi ? 22 : 17);
         const cols = [
-          { label: 'BAT SPEED', val: `${clip.metrics.batSpeedMph.toFixed(1)} mph`, color: '#F59E0B' },
-          { label: 'EXIT VELO', val: `${clip.metrics.exitVelocityMph.toFixed(1)} mph`, color: '#F4F7FA' },
-          { label: 'LAUNCH', val: `${clip.metrics.launchAngleDeg.toFixed(1)}°`, color: clip.metrics.isSweetSpot ? '#10B981' : '#F4F7FA' },
-          { label: 'BAT ANGLE', val: `${clip.metrics.attackAngleDeg >= 0 ? '+' : ''}${clip.metrics.attackAngleDeg.toFixed(1)}°`, color: '#38BDF8' },
+          {
+            label: 'BAT SPEED',
+            val: clip.metrics.batSpeedMph > 0 ? `${clip.metrics.batSpeedMph.toFixed(1)} mph` : '—',
+            color: '#F59E0B',
+          },
+          {
+            label: 'EXIT VELO',
+            val:
+              clip.metrics.exitVelocityMph > 0
+                ? `${clip.metrics.exitVelocityMph.toFixed(1)} mph`
+                : '—',
+            color: '#F4F7FA',
+          },
+          {
+            label: 'LAUNCH',
+            val:
+              clip.metrics.exitVelocityMph > 0
+                ? `${clip.metrics.launchAngleDeg.toFixed(1)}°`
+                : '—',
+            color: clip.metrics.isSweetSpot ? '#10B981' : '#F4F7FA',
+          },
+          {
+            label: 'BAT ANGLE',
+            val:
+              clip.metrics.batSpeedMph > 0
+                ? `${clip.metrics.attackAngleDeg >= 0 ? '+' : ''}${clip.metrics.attackAngleDeg.toFixed(1)}°`
+                : '—',
+            color: '#38BDF8',
+          },
           {
             label: 'CONTACT ΔT',
             val: `${timestampMs >= 0 ? '+' : ''}${timestampMs} ms`,
@@ -229,40 +279,99 @@ export const ReplayCanvas: React.FC<ReplayCanvasProps> = ({
           ctx.fillText(c.val, x, baseY);
         });
 
-        // Top-left swing timestamp tag
-        ctx.fillStyle = 'rgba(11, 15, 20, 0.72)';
-        ctx.fillRect(12, 12, isHdmi ? 230 : 185, isHdmi ? 30 : 24);
-        ctx.fillStyle = '#F4F7FA';
+        // Top-left swing provenance & frame tag
+        const sourceTag =
+          clip.sourceType === 'video'
+            ? 'SLOW-MO VIDEO'
+            : clip.sourceType === 'camera'
+              ? 'CAMERA VIDEO'
+              : clip.sourceType === 'simulator'
+                ? 'SIMULATOR'
+                : 'MODEL';
+        const tagText = `SWING #${clip.swingNumber} · ${sourceTag} · ${clip.metrics.capturedFps} FPS · F${safeIdx + 1}/${totalFrames}`;
         ctx.font = `600 ${isHdmi ? 13 : 11}px "JetBrains Mono", monospace`;
-        ctx.fillText(
-          `SWING #${clip.swingNumber} · ${clip.metrics.capturedFps} FPS · F${safeIdx + 1}/${totalFrames}`,
-          20,
-          isHdmi ? 31 : 28,
-        );
+        const tagW = ctx.measureText(tagText).width + 18;
+        ctx.fillStyle = 'rgba(11, 15, 20, 0.78)';
+        ctx.fillRect(12, 12, tagW, isHdmi ? 30 : 24);
+        ctx.fillStyle = isRealVideoClip ? '#10B981' : '#F4F7FA';
+        ctx.fillText(tagText, 20, isHdmi ? 31 : 28);
         ctx.restore();
       }
     };
 
-    // If clip has real captured JPEG frames, draw the captured image
+    // 1. Real captured frame path — draw real JPEG video frame with race-safe async handling
     if (frame && frame.dataUrl) {
       const cached = imageCacheRef.current.get(frame.dataUrl);
-      if (cached && cached.complete) {
+      if (cached && cached.complete && cached.naturalWidth > 0) {
         ctx.drawImage(cached, 0, 0, width, height);
-        drawAllOverlays(frame.telemetry.barrelTip, frame.telemetry.ballPos, frame.telemetry.timestampMs);
+        drawAllOverlays(
+          frame.telemetry.barrelTip,
+          frame.telemetry.ballPos,
+          frame.telemetry.timestampMs,
+          frame.telemetry.ballStreak,
+        );
       } else {
-        const img = new Image();
+        const img = cached ?? new Image();
         img.onload = () => {
+          if (cancelled) return;
           imageCacheRef.current.set(frame.dataUrl, img);
           ctx.drawImage(img, 0, 0, width, height);
-          drawAllOverlays(frame.telemetry.barrelTip, frame.telemetry.ballPos, frame.telemetry.timestampMs);
+          drawAllOverlays(
+            frame.telemetry.barrelTip,
+            frame.telemetry.ballPos,
+            frame.telemetry.timestampMs,
+            frame.telemetry.ballStreak,
+          );
         };
-        img.src = frame.dataUrl;
+        if (!cached) {
+          img.src = frame.dataUrl;
+          imageCacheRef.current.set(frame.dataUrl, img);
+        }
       }
-      return;
+      return () => {
+        cancelled = true;
+      };
     }
 
-    // Fallback for historical persisted clips (frames array trimmed for localStorage):
-    // Reconstruct exact biomechanical frame on the fly from the swing's recorded metrics!
+    // 2. Real video clip whose frames are still hydrating from IndexedDB or were evicted —
+    //    NEVER substitute a simulated stick-figure diagram for real camera/video footage.
+    if (isRealVideoClip) {
+      ctx.fillStyle = '#0D131B';
+      ctx.fillRect(0, 0, width, height);
+      drawAllOverlays(null, null, 0, null);
+
+      ctx.save();
+      ctx.fillStyle = 'rgba(11, 15, 20, 0.86)';
+      ctx.fillRect(width * 0.16, height * 0.36, width * 0.68, height * 0.24);
+      ctx.strokeStyle = '#24303F';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(width * 0.16, height * 0.36, width * 0.68, height * 0.24);
+      ctx.fillStyle = '#F4F7FA';
+      ctx.font = `600 ${isHdmi ? 16 : 13}px system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.fillText(
+        hydratingFrames
+          ? 'Loading captured slow-motion frames from device storage…'
+          : 'Original video frames were cleared from local browser storage',
+        width / 2,
+        height * 0.46,
+      );
+      ctx.fillStyle = '#8FA1B3';
+      ctx.font = `400 ${isHdmi ? 13 : 11}px system-ui, sans-serif`;
+      ctx.fillText(
+        hydratingFrames
+          ? 'Real video frames will appear automatically.'
+          : 'Telemetry trajectories remain saved; re-import clip to review raw frames.',
+        width / 2,
+        height * 0.54,
+      );
+      ctx.restore();
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    // 3. Simulator / historical model reconstruction path
     const progress = 0.2 + (safeIdx / Math.max(1, totalFrames - 1)) * 0.68;
     const dtMs = Math.round(1000 / Math.max(30, clip.metrics.capturedFps));
     const tel = renderCageFrameAtState(
@@ -291,8 +400,12 @@ export const ReplayCanvas: React.FC<ReplayCanvasProps> = ({
         idlePhase: 0,
       },
     );
-    drawAllOverlays(tel.barrelTip, tel.ballPos, (safeIdx - clip.contactFrameIndex) * dtMs);
-  }, [clip, frameIndex, overlays, activeRef, isHdmi]);
+    drawAllOverlays(tel.barrelTip, tel.ballPos, (safeIdx - clip.contactFrameIndex) * dtMs, null);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [clip, frameIndex, overlays, activeRef, isHdmi, hydratingFrames]);
 
   return (
     <canvas

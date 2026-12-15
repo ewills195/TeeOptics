@@ -12,9 +12,20 @@ export type ActivityClassification =
 
 export type BattedBallType = 'Ground Ball' | 'Line Drive' | 'Fly Ball' | 'Pop Up';
 
+export type ClipSourceType = 'camera' | 'video' | 'simulator' | 'historical';
+
+export type MeasurementConfidence = 'high' | 'medium' | 'low' | 'unmeasured';
+
 export interface Point2D {
   x: number; // Normalized 0..1 relative to frame width
   y: number; // Normalized 0..1 relative to frame height
+}
+
+export interface ScaleCalibrationReference {
+  p1: Point2D;
+  p2: Point2D;
+  referenceInches: number;
+  label: string;
 }
 
 export interface CalibrationConfig {
@@ -32,6 +43,31 @@ export interface CalibrationConfig {
   launchDirection: 'right' | 'left';
   /** Baseball diameter in meters (regulation = 0.0735m / 2.90 in) */
   ballDiameterM: number;
+  /** Optional two-tap on-screen scale reference (e.g. 30" tee stem or 33" bat) */
+  scaleReference?: ScaleCalibrationReference | null;
+  /** Typical mobile CMOS rolling-shutter readout duration from top to bottom row (ms) */
+  rollingShutterReadoutMs?: number;
+}
+
+export interface BallStreakDetection {
+  /** Normalized start & end points of elongated motion-blur streak */
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  /** Centroid of the detected blob/streak */
+  cx: number;
+  cy: number;
+  /** Major-axis length scaled to canonical 640px frame width */
+  lengthPx: number;
+  /** Angle of the streak in degrees relative to horizontal launch direction */
+  angleDeg: number;
+  /** Aspect ratio (major / minor axis) — >1.8 indicates clear motion blur streak */
+  aspectRatio: number;
+  /** Pixel count in connected component */
+  pixelCount: number;
+  /** Heuristic detection confidence 0..1 */
+  confidence: number;
 }
 
 export interface FrameTelemetry {
@@ -44,6 +80,12 @@ export interface FrameTelemetry {
   instantBatAngleDeg: number | null;
   teeEnergy: number;
   batterBoxEnergy: number;
+  /** Optical debug metadata for filmstrip inspection */
+  ballStreak?: BallStreakDetection | null;
+  teeBallPresent?: boolean;
+  globalLumaMean?: number;
+  flickerCompensated?: boolean;
+  mediaTimeMs?: number;
 }
 
 export interface CapturedFrame {
@@ -66,6 +108,12 @@ export interface SwingMetrics {
   contactQualityScore: number; // 0-100 biomechanical efficiency index
   capturedFps: number;
   motionBlurCompensated: boolean;
+  /** Explicit reliability signal so UI never presents fabricated fallback numbers */
+  measurementConfidence?: MeasurementConfidence;
+  measurementNotes?: string;
+  rollingShutterCorrected?: boolean;
+  magnusLiftIncluded?: boolean;
+  trajectoryResidualPx?: number;
 }
 
 export interface SwingClip {
@@ -81,7 +129,29 @@ export interface SwingClip {
   /** Stored key trajectories even if heavy frame buffers are trimmed for localStorage persistence */
   barrelTrail: Point2D[];
   ballTrail: Point2D[];
+  /** Provenance of the frames so replay never confuses real video with synthetic models */
+  sourceType?: ClipSourceType;
+  /** Original captured frame count (useful when frames are lazily hydrated from IndexedDB) */
+  storedFrameCount?: number;
   notes?: string;
+}
+
+export interface VideoProbeMetadata {
+  fileName: string;
+  fileSizeBytes: number;
+  durationSec: number;
+  width: number;
+  height: number;
+  /** Playback container FPS (e.g., 30 fps for a slow-mo video file) */
+  playbackFps: number;
+  /** True native sensor capture FPS (e.g., 120 or 240 fps from phone Slow-Mo metadata) */
+  detectedNativeFps: number;
+  /** Ratio detectedNativeFps / playbackFps (e.g. 8 for 240fps played at 30fps) */
+  slowMoFactor: number;
+  frameCountEstimate: number;
+  probeMethod: 'mp4-container' | 'video-callback' | 'fallback';
+  decodeEngine: 'webcodecs' | 'video-frame-callback';
+  containerCodec?: string;
 }
 
 export interface ActivityEvent {
