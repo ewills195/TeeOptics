@@ -226,3 +226,48 @@ export interface FrameRateAssessment {
   tierLabel: 'Standard (Blur-Compensated)' | 'Enhanced Mobile' | 'High-Speed Optimal' | 'Broadcast Slow-Mo';
   recommendation: string;
 }
+
+export type TvConnectionState = 'disconnected' | 'waiting' | 'connecting' | 'paired' | 'error';
+
+export type TvTransportKind = 'webrtc-lan' | 'webrtc-direct' | 'local-tab' | 'none';
+
+export interface TvPrivacySettings {
+  maskPlayerName: boolean;
+  includeVideoFrames: boolean;
+}
+
+export interface TvLiveStatusPayload {
+  classification: ActivityClassification;
+  label: string;
+  detail: string;
+  teeEnergy: number;
+  boxEnergy: number;
+  cooldownRemainingMs: number;
+  flickerCompensated: boolean;
+  fps: number;
+  sourceMode: CameraSourceMode;
+  teeLocation: HittingSession['teeLocation'];
+  updatedAtMs: number;
+}
+
+export interface TvSessionSnapshotPayload {
+  profileLabel: string;
+  bats: Handedness;
+  batSpec: string;
+  sessionLabel: string;
+  teeLocation: HittingSession['teeLocation'];
+  summary: SessionSummary;
+  recentExitVelos: number[];
+  overlays: OverlaySettings;
+  latestClipId: string | null;
+  updatedAtMs: number;
+}
+
+export interface TvSyncDiagnostics {
+  transport: TvTransportKind;
+  encryptedSignaling: boolean;
+  dtlsVerified: boolean;
+  maxUsersLocked: boolean;
+  lastTransferBytes: number;
+  lastLatencyMs: number | null;
+}
