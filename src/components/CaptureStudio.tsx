@@ -4,25 +4,26 @@ import {
   CheckCircle2,
   Crosshair,
   Film,
-  Focus,
   Info,
   Play,
-  RefreshCw,
   Ruler,
   ScanSearch,
   ShieldAlert,
   SlidersHorizontal,
   Sparkles,
-  Sun,
+  Tv,
   Upload,
-  Zap,
 } from 'lucide-react';
 import type {
   ActivityClassification,
   ActivityEvent,
   BallStreakDetection,
   CalibrationConfig,
+  CameraDeviceOption,
+  CameraResolutionPreset,
   CameraSourceMode,
+  CameraTrackCapabilitiesSummary,
+  CameraViewTransform,
   Handedness,
   PlayerProfile,
   Point2D,
@@ -48,6 +49,17 @@ import {
   estimatePpmFromTripodDistance,
   getFrameRateAssessment,
 } from '../engine/physics';
+import {
+  applyTrackConstraintSafe,
+  createEmptyCapabilitiesSummary,
+  drawVideoSourceToCanvas,
+  enumerateClassifiedCameras,
+  estimateCameraPpm,
+  extractTrackCapabilities,
+  openManagedCameraStream,
+  probeBestHighFpsForDevice,
+} from '../engine/cameraController';
+import { CameraDirectorPanel } from './CameraDirectorPanel';
 
 interface CaptureStudioProps {
   activeProfile: PlayerProfile;
@@ -62,6 +74,8 @@ interface CaptureStudioProps {
   onStartNewSession: (teeLocation: 'Middle' | 'Inside' | 'Outside' | 'High' | 'Low') => void;
   teeLocation: 'Middle' | 'Inside' | 'Outside' | 'High' | 'Low';
   onLiveStatusChange?: (status: TvLiveStatusPayload) => void;
+  tvPaired?: boolean;
+  onOpenTvPair?: () => void;
 }
 
 interface LiveRingFrame {
@@ -88,12 +102,12 @@ interface LiveOverlayTelemetry {
   cooldownRemainingMs: number;
 }
 
-interface CameraHardwareCaps {
-  supportsFocusLock: boolean;
-  supportsFastShutter: boolean;
-  minExposureTime?: number;
-  maxExposureTime?: number;
-}
+const DEFAULT_VIEW_TRANSFORM: CameraViewTransform = {
+  softwareZoom: 1,
+  panX: 0,
+  panY: 0,
+  mirrorHorizontal: false,
+};
 
 const SCALE_PRESETS = [
   { label: '30" Tee Stem', inches: 30 },
@@ -115,18 +129,44 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
   onStartNewSession,
   teeLocation,
   onLiveStatusChange,
+  tvPaired = false,
+  onOpenTvPair,
 }) => {
   const [sourceMode, setSourceMode] = useState<CameraSourceMode>('simulator');
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraActive, setCameraActive] = useState(false);
   const [measuredFps, setMeasuredFps] = useState<number>(calibration.fps);
   const [wakeLockActive, setWakeLockActive] = useState(false);
-  const [cameraCaps, setCameraCaps] = useState<CameraHardwareCaps>({
-    supportsFocusLock: false,
-    supportsFastShutter: false,
+
+  // Camera Director & anti-fisheye lens state
+  const [cameraDevices, setCameraDevices] = useState<CameraDeviceOption[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+  const [preferredFacing, setPreferredFacing] = useState<'environment' | 'user'>('environment');
+  const [activeCameraOption, setActiveCameraOption] = useState<CameraDeviceOption | null>(null);
+  const [cameraCaps, setCameraCaps] = useState<CameraTrackCapabilitiesSummary>(() =>
+    createEmptyCapabilitiesSummary(),
+  );
+  const [cameraVideoSize, setCameraVideoSize] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
   });
+  const [aspectCropped, setAspectCropped] = useState(false);
+  const [resolutionPreset, setResolutionPreset] = useState<CameraResolutionPreset>('720p');
+  const [targetCameraFps, setTargetCameraFps] = useState<number>(60);
+  const [hardwareZoom, setHardwareZoom] = useState<number>(1);
+  const [viewTransform, setViewTransform] = useState<CameraViewTransform>(DEFAULT_VIEW_TRANSFORM);
   const [focusLocked, setFocusLocked] = useState(false);
+  const [focusDistance, setFocusDistance] = useState<number>(0);
   const [fastShutterEnabled, setFastShutterEnabled] = useState(false);
+  const [exposureComp, setExposureComp] = useState<number>(0);
+  const [torchEnabled, setTorchEnabled] = useState(false);
+  const [showFramingGrid, setShowFramingGrid] = useState(true);
+  const [tiltDeg, setTiltDeg] = useState<number | null>(null);
+  const [needsMotionPermission, setNeedsMotionPermission] = useState(false);
+  const [directorMode, setDirectorMode] = useState<boolean>(tvPaired);
+  const [probingFps, setProbingFps] = useState(false);
+  const [probeNote, setProbeNote] = useState<string | null>(null);
+  const [scaleStaleNote, setScaleStaleNote] = useState<string | null>(null);
 
   const [liveState, setLiveState] = useState<{
     classification: ActivityClassification;
@@ -199,6 +239,8 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
   onSwingCapturedRef.current = onSwingCaptured;
   const onNonSwingEventRef = useRef(onNonSwingEvent);
   onNonSwingEventRef.current = onNonSwingEvent;
+  const onUpdateCalibrationRef = useRef(onUpdateCalibration);
+  onUpdateCalibrationRef.current = onUpdateCalibration;
   const scaleCalibModeRef = useRef(scaleCalibMode);
   scaleCalibModeRef.current = scaleCalibMode;
   const scaleFirstTapRef = useRef(scaleFirstTap);
@@ -209,6 +251,31 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
   videoProbeRef.current = videoProbe;
   const videoNativeFpsOverrideRef = useRef(videoNativeFpsOverride);
   videoNativeFpsOverrideRef.current = videoNativeFpsOverride;
+  const viewTransformRef = useRef(viewTransform);
+  viewTransformRef.current = viewTransform;
+  const showFramingGridRef = useRef(showFramingGrid);
+  showFramingGridRef.current = showFramingGrid;
+  const tiltDegRef = useRef(tiltDeg);
+  tiltDegRef.current = tiltDeg;
+  const measuredFpsRef = useRef(measuredFps);
+  measuredFpsRef.current = measuredFps;
+  const hardwareZoomRef = useRef(hardwareZoom);
+  hardwareZoomRef.current = hardwareZoom;
+  const activeCameraOptionRef = useRef(activeCameraOption);
+  activeCameraOptionRef.current = activeCameraOption;
+  const selectedDeviceIdRef = useRef(selectedDeviceId);
+  selectedDeviceIdRef.current = selectedDeviceId;
+  const preferredFacingRef = useRef(preferredFacing);
+  preferredFacingRef.current = preferredFacing;
+  const resolutionPresetRef = useRef(resolutionPreset);
+  resolutionPresetRef.current = resolutionPreset;
+  const targetCameraFpsRef = useRef(targetCameraFps);
+  targetCameraFpsRef.current = targetCameraFps;
+  const aspectCroppedRef = useRef(aspectCropped);
+  aspectCroppedRef.current = aspectCropped;
+  const cameraCapsRef = useRef(cameraCaps);
+  cameraCapsRef.current = cameraCaps;
+  const lastVideoDimRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
 
   // Live exact-frame buffers (raw offscreen canvases — JPEG encoding happens ONLY on swing capture)
   const barrelHistoryRef = useRef<{ pt: Point2D; tSec: number }[]>([]);
@@ -217,16 +284,33 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
   const pendingPostFramesRef = useRef<number>(0);
   const pendingSwingMetaRef = useRef<{ contactTimeMs: number; blurPx: number } | null>(null);
 
+  // Auto-enable Director layout when Fire TV becomes paired
+  useEffect(() => {
+    if (tvPaired) {
+      setDirectorMode(true);
+    }
+  }, [tvPaired]);
+
   const onLiveStatusChangeRef = useRef(onLiveStatusChange);
   onLiveStatusChangeRef.current = onLiveStatusChange;
   const lastStatusEmitRef = useRef<{ key: string; atMs: number }>({ key: '', atMs: 0 });
+
+  const cameraSummaryString =
+    sourceMode === 'camera' && activeCameraOption
+      ? `${activeCameraOption.shortBadge} · ${
+          cameraVideoSize.width > 0 ? `${cameraVideoSize.width}×${cameraVideoSize.height}` : resolutionPreset
+        } · ${(
+          (cameraCaps.supportsHardwareZoom ? hardwareZoom : 1) * viewTransform.softwareZoom
+        ).toFixed(2)}×`
+      : undefined;
 
   useEffect(() => {
     const emitter = onLiveStatusChangeRef.current;
     if (!emitter) return;
     const now = Date.now();
     const lockoutBucket = Math.ceil(liveState.cooldownRemainingMs / 250);
-    const key = `${liveState.classification}|${liveState.label}|${lockoutBucket}|${sourceMode}|${calibration.fps}|${teeLocation}`;
+    const activeFps = sourceMode === 'camera' ? measuredFps : calibration.fps;
+    const key = `${liveState.classification}|${liveState.label}|${lockoutBucket}|${sourceMode}|${activeFps}|${teeLocation}|${cameraSummaryString ?? ''}`;
     const isTransition = key !== lastStatusEmitRef.current.key;
     if (!isTransition && now - lastStatusEmitRef.current.atMs < 250) {
       return;
@@ -240,12 +324,13 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
       boxEnergy: liveState.boxEnergy,
       cooldownRemainingMs: liveState.cooldownRemainingMs,
       flickerCompensated: liveState.flickerCompensated,
-      fps: calibration.fps,
+      fps: activeFps,
       sourceMode,
       teeLocation,
       updatedAtMs: now,
+      cameraSummary: cameraSummaryString,
     });
-  }, [liveState, sourceMode, calibration.fps, teeLocation]);
+  }, [liveState, sourceMode, calibration.fps, measuredFps, teeLocation, cameraSummaryString]);
 
   // Terminate worker cleanly on unmount
   useEffect(() => {
@@ -289,120 +374,344 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
     setCameraActive(false);
     setFocusLocked(false);
     setFastShutterEnabled(false);
+    setTorchEnabled(false);
     void releaseWakeLock();
   }, [releaseWakeLock]);
 
-  const startLiveCamera = useCallback(async () => {
-    setCameraError(null);
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setCameraError(
-        'Camera API is unavailable in this browser context. Use Cage Simulator or Import Slow-Mo Video to analyze swings.',
-      );
-      return;
-    }
-    try {
-      stopCameraStream();
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: false,
-        video: {
-          facingMode: { ideal: 'environment' },
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
-          frameRate: { ideal: Math.min(120, calibrationRef.current.fps), min: 30 },
-        },
-      });
-      streamRef.current = stream;
-      const track = stream.getVideoTracks()[0];
-      const settings = track.getSettings();
-      if (settings.frameRate && settings.frameRate >= 24) {
-        const rounded = Math.round(settings.frameRate);
-        setMeasuredFps(rounded);
-        onUpdateCalibration({ ...calibrationRef.current, fps: rounded });
+  const syncCalibrationForOpticalChange = useCallback(
+    (baseFovDeg: number, hwZoom: number, swZoom: number, nextFps?: number, clearScaleNote = true) => {
+      const cur = calibrationRef.current;
+      const ppm = Math.round(estimateCameraPpm(cur.cameraDistanceM, baseFovDeg, hwZoom, swZoom, 640));
+      if (clearScaleNote && cur.scaleReference) {
+        setScaleStaleNote('Lens or zoom changed — re-run 2-Tap Scale Calibration for exact speeds.');
       }
-
-      // Probe Android Chrome MediaTrackCapabilities for Focus Lock & Fast Shutter
-      const caps = (
-        typeof track.getCapabilities === 'function' ? track.getCapabilities() : {}
-      ) as Record<string, unknown>;
-      const focusModes = Array.isArray(caps.focusMode) ? (caps.focusMode as string[]) : [];
-      const exposureModes = Array.isArray(caps.exposureMode) ? (caps.exposureMode as string[]) : [];
-      const expRange = caps.exposureTime as { min?: number; max?: number } | undefined;
-      setCameraCaps({
-        supportsFocusLock: focusModes.includes('manual') || focusModes.includes('single-shot'),
-        supportsFastShutter: exposureModes.includes('manual') && Boolean(expRange?.min),
-        minExposureTime: expRange?.min,
-        maxExposureTime: expRange?.max,
+      onUpdateCalibrationRef.current({
+        ...cur,
+        fps: nextFps ?? cur.fps,
+        pixelsPerMeter: ppm,
+        scaleReference: clearScaleNote ? null : cur.scaleReference,
       });
-
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play();
-      }
-      setCameraActive(true);
       classifierRef.current.reset();
       visionClientRef.current?.reset();
       frameRingRef.current = [];
       barrelHistoryRef.current = [];
       ballHistoryRef.current = [];
+    },
+    [],
+  );
+
+  const startLiveCamera = useCallback(
+    async (overrides?: {
+      deviceId?: string | null;
+      facing?: 'environment' | 'user';
+      preset?: CameraResolutionPreset;
+      fps?: number;
+      keepZoom?: boolean;
+    }) => {
+      setCameraError(null);
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        setCameraError(
+          'Camera API is unavailable in this browser context. Use Cage Simulator or Import Slow-Mo Video to analyze swings.',
+        );
+        return;
+      }
+
+      const reqDeviceId =
+        overrides && 'deviceId' in overrides ? overrides.deviceId ?? null : selectedDeviceIdRef.current;
+      const reqFacing = overrides?.facing ?? preferredFacingRef.current;
+      const reqPreset = overrides?.preset ?? resolutionPresetRef.current;
+      const reqFps = overrides?.fps ?? targetCameraFpsRef.current;
+
+      try {
+        stopCameraStream();
+        const res = await openManagedCameraStream({
+          deviceId: reqDeviceId,
+          preferredFacing: reqFacing,
+          resolutionPreset: reqPreset,
+          targetFps: reqFps,
+        });
+
+        streamRef.current = res.stream;
+        setCameraDevices(res.devices);
+        setActiveCameraOption(res.activeOption);
+        if (res.activeOption) {
+          setSelectedDeviceId(res.activeOption.deviceId);
+          setPreferredFacing(res.activeOption.facing === 'user' ? 'user' : 'environment');
+        }
+        setCameraCaps(res.caps);
+        setHardwareZoom(res.currentZoom);
+        setExposureComp(res.currentExposureComp);
+        setFocusDistance(res.currentFocusDistance);
+        setMeasuredFps(res.negotiatedFps);
+        setTorchEnabled(false);
+
+        const nextTransform: CameraViewTransform = overrides?.keepZoom
+          ? viewTransformRef.current
+          : {
+              ...DEFAULT_VIEW_TRANSFORM,
+              mirrorHorizontal: res.activeOption?.facing === 'user',
+            };
+        setViewTransform(nextTransform);
+
+        if (videoRef.current) {
+          videoRef.current.srcObject = res.stream;
+          await videoRef.current.play();
+          setCameraVideoSize({
+            width: videoRef.current.videoWidth || res.caps.reportedWidth,
+            height: videoRef.current.videoHeight || res.caps.reportedHeight,
+          });
+        } else {
+          setCameraVideoSize({
+            width: res.caps.reportedWidth,
+            height: res.caps.reportedHeight,
+          });
+        }
+
+        const baseFov = res.activeOption?.estimatedHorizontalFovDeg ?? 66;
+        syncCalibrationForOpticalChange(
+          baseFov,
+          res.caps.supportsHardwareZoom ? res.currentZoom : 1,
+          nextTransform.softwareZoom,
+          res.negotiatedFps,
+          !overrides?.keepZoom,
+        );
+
+        setCameraActive(true);
+        void acquireWakeLock();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Camera permission denied';
+        setCameraError(
+          `Unable to start camera (${msg}). Grant camera access on your phone or switch to Cage Simulator / Import Video.`,
+        );
+        setCameraActive(false);
+      }
+    },
+    [stopCameraStream, acquireWakeLock, syncCalibrationForOpticalChange],
+  );
+
+  const handleSelectDevice = (deviceId: string) => {
+    setProbeNote(null);
+    setScaleStaleNote(null);
+    const chosen = cameraDevices.find((d) => d.deviceId === deviceId);
+    const nextFacing = chosen?.facing === 'user' ? 'user' : 'environment';
+    setSelectedDeviceId(deviceId);
+    setPreferredFacing(nextFacing);
+    void startLiveCamera({ deviceId, facing: nextFacing });
+  };
+
+  const handleFlipFacing = () => {
+    setProbeNote(null);
+    setScaleStaleNote(null);
+    const nextFacing = preferredFacing === 'user' ? 'environment' : 'user';
+    setPreferredFacing(nextFacing);
+    setSelectedDeviceId(null);
+    void startLiveCamera({ deviceId: null, facing: nextFacing });
+  };
+
+  const handleRescanDevices = () => {
+    void enumerateClassifiedCameras().then((list) => setCameraDevices(list));
+  };
+
+  const handleChangeTargetFps = (fps: number) => {
+    setProbeNote(null);
+    setTargetCameraFps(fps);
+    void startLiveCamera({ fps, keepZoom: true });
+  };
+
+  const handleChangeResolution = (preset: CameraResolutionPreset) => {
+    setProbeNote(null);
+    setResolutionPreset(preset);
+    void startLiveCamera({ preset, keepZoom: true });
+  };
+
+  const handleProbeMaxFps = async () => {
+    if (probingFps || !navigator.mediaDevices?.getUserMedia) return;
+    setProbingFps(true);
+    setProbeNote(null);
+    try {
+      stopCameraStream();
+      const result = await probeBestHighFpsForDevice({
+        deviceId: selectedDeviceIdRef.current,
+        preferredFacing: preferredFacingRef.current,
+        videoEl: videoRef.current,
+      });
+      streamRef.current = result.stream;
+      const track = result.stream.getVideoTracks()[0];
+      const info = track ? extractTrackCapabilities(track) : null;
+      if (info) {
+        setCameraCaps(info.caps);
+        setHardwareZoom(info.currentZoom);
+        setExposureComp(info.currentExposureComp);
+        setFocusDistance(info.currentFocusDistance);
+      }
+      setResolutionPreset(result.resolutionPreset);
+      setTargetCameraFps(result.measuredFps >= 100 ? 120 : result.measuredFps >= 50 ? 60 : 30);
+      setMeasuredFps(result.measuredFps);
+      setProbeNote(result.note);
+      setCameraActive(true);
+      if (videoRef.current) {
+        setCameraVideoSize({
+          width: videoRef.current.videoWidth || info?.caps.reportedWidth || 0,
+          height: videoRef.current.videoHeight || info?.caps.reportedHeight || 0,
+        });
+      }
+      onUpdateCalibrationRef.current({
+        ...calibrationRef.current,
+        fps: result.measuredFps,
+      });
       void acquireWakeLock();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Camera permission denied';
-      setCameraError(
-        `Unable to start rear camera (${msg}). Grant camera access on your phone or switch to Cage Simulator / Import Video.`,
-      );
-      setCameraActive(false);
+      setProbeNote(err instanceof Error ? err.message : 'Unable to probe FPS modes.');
+      void startLiveCamera();
+    } finally {
+      setProbingFps(false);
     }
-  }, [stopCameraStream, onUpdateCalibration, acquireWakeLock]);
+  };
+
+  const handleChangeCombinedZoom = async (targetTotalZoom: number) => {
+    const track = streamRef.current?.getVideoTracks()[0];
+    const baseFov = activeCameraOption?.estimatedHorizontalFovDeg ?? 66;
+    let nextHwZoom = 1;
+    let nextSwZoom = 1;
+
+    if (cameraCaps.supportsHardwareZoom && track) {
+      const clampedHw = Math.max(cameraCaps.minZoom, Math.min(cameraCaps.maxZoom, targetTotalZoom));
+      const applied = await applyTrackConstraintSafe(track, { zoom: clampedHw });
+      if (applied) {
+        nextHwZoom = Math.round(clampedHw * 100) / 100;
+        setHardwareZoom(nextHwZoom);
+      } else {
+        nextHwZoom = hardwareZoom;
+      }
+      nextSwZoom = Math.max(1, Math.min(3, Math.round((targetTotalZoom / Math.max(0.5, nextHwZoom)) * 100) / 100));
+    } else {
+      nextHwZoom = 1;
+      nextSwZoom = Math.max(1, Math.min(3, Math.round(targetTotalZoom * 100) / 100));
+    }
+
+    setViewTransform((prev) => ({
+      ...prev,
+      softwareZoom: nextSwZoom,
+      panX: nextSwZoom <= 1.01 && !aspectCropped ? 0 : prev.panX,
+      panY: nextSwZoom <= 1.01 && !aspectCropped ? 0 : prev.panY,
+    }));
+
+    syncCalibrationForOpticalChange(baseFov, nextHwZoom, nextSwZoom, undefined, true);
+  };
 
   const applyCameraFocusLock = async (lock: boolean) => {
     const track = streamRef.current?.getVideoTracks()[0];
-    if (!track || typeof track.applyConstraints !== 'function') return;
-    try {
-      await track.applyConstraints({
-        advanced: [{ focusMode: lock ? 'manual' : 'continuous' } as MediaTrackConstraintSet],
-      });
+    const ok = await applyTrackConstraintSafe(track, {
+      focusMode: lock ? 'manual' : 'continuous',
+    });
+    if (ok) {
       setFocusLocked(lock);
-    } catch {
-      try {
-        await track.applyConstraints({
-          advanced: [{ focusMode: lock ? 'single-shot' : 'continuous' } as MediaTrackConstraintSet],
-        });
-        setFocusLocked(lock);
-      } catch {
-        // Unsupported on this device
-      }
+      return;
     }
+    const fallbackOk = await applyTrackConstraintSafe(track, {
+      focusMode: lock ? 'single-shot' : 'continuous',
+    });
+    if (fallbackOk) {
+      setFocusLocked(lock);
+    }
+  };
+
+  const handleChangeFocusDistance = async (dist: number) => {
+    setFocusDistance(dist);
+    const track = streamRef.current?.getVideoTracks()[0];
+    const ok = await applyTrackConstraintSafe(track, {
+      focusMode: 'manual',
+      focusDistance: dist,
+    });
+    if (ok) setFocusLocked(true);
   };
 
   const applyFastShutter = async (fast: boolean) => {
     const track = streamRef.current?.getVideoTracks()[0];
-    if (!track || typeof track.applyConstraints !== 'function') return;
-    try {
-      if (fast && cameraCaps.minExposureTime !== undefined) {
-        // Target ~1/500s - 1/1000s (in 100us units on Android Chrome -> 10 to 20, clamped to sensor min/max)
-        const target = Math.max(
-          cameraCaps.minExposureTime,
-          Math.min(cameraCaps.maxExposureTime ?? 40, 20),
-        );
-        await track.applyConstraints({
-          advanced: [
-            {
-              exposureMode: 'manual',
-              exposureTime: target,
-            } as MediaTrackConstraintSet,
-          ],
-        });
-        setFastShutterEnabled(true);
-      } else {
-        await track.applyConstraints({
-          advanced: [{ exposureMode: 'continuous' } as MediaTrackConstraintSet],
-        });
-        setFastShutterEnabled(false);
-      }
-    } catch {
-      // Unsupported on this device
+    if (fast && cameraCaps.minExposureTime !== undefined) {
+      const target = Math.max(
+        cameraCaps.minExposureTime,
+        Math.min(cameraCaps.maxExposureTime ?? 40, 20),
+      );
+      const ok = await applyTrackConstraintSafe(track, {
+        exposureMode: 'manual',
+        exposureTime: target,
+      });
+      if (ok) setFastShutterEnabled(true);
+    } else {
+      const ok = await applyTrackConstraintSafe(track, {
+        exposureMode: 'continuous',
+      });
+      if (ok) setFastShutterEnabled(false);
     }
   };
+
+  const handleChangeExposureComp = async (ev: number) => {
+    setExposureComp(ev);
+    const track = streamRef.current?.getVideoTracks()[0];
+    await applyTrackConstraintSafe(track, { exposureCompensation: ev });
+  };
+
+  const handleToggleTorch = async () => {
+    const next = !torchEnabled;
+    const track = streamRef.current?.getVideoTracks()[0];
+    const ok = await applyTrackConstraintSafe(track, { torch: next });
+    if (ok) setTorchEnabled(next);
+  };
+
+  const handleRequestTiltPermission = async () => {
+    const devOri = window.DeviceOrientationEvent as unknown as {
+      requestPermission?: () => Promise<'granted' | 'denied'>;
+    };
+    if (typeof devOri?.requestPermission === 'function') {
+      try {
+        const res = await devOri.requestPermission();
+        if (res === 'granted') {
+          setNeedsMotionPermission(false);
+        }
+      } catch {
+        // Ignore permission denial
+      }
+    }
+  };
+
+  // Passive Android deviceorientation horizon tilt listener (never auto-prompts iOS)
+  useEffect(() => {
+    if (sourceMode !== 'camera' || typeof window === 'undefined' || !('DeviceOrientationEvent' in window)) {
+      setTiltDeg(null);
+      setNeedsMotionPermission(false);
+      return;
+    }
+
+    const devOri = window.DeviceOrientationEvent as unknown as {
+      requestPermission?: () => Promise<'granted' | 'denied'>;
+    };
+    if (typeof devOri?.requestPermission === 'function') {
+      setNeedsMotionPermission(true);
+    }
+
+    const onOrientation = (ev: DeviceOrientationEvent) => {
+      if (ev.gamma === null && ev.beta === null) return;
+      const isLandscape = window.innerWidth > window.innerHeight;
+      const rawTilt = isLandscape ? ev.beta ?? 0 : ev.gamma ?? 0;
+      const clamped = Math.max(-45, Math.min(45, Math.round(rawTilt * 10) / 10));
+      setTiltDeg(clamped);
+      setNeedsMotionPermission(false);
+    };
+
+    window.addEventListener('deviceorientation', onOrientation);
+    return () => window.removeEventListener('deviceorientation', onOrientation);
+  }, [sourceMode]);
+
+  // Listen for hot-plugged USB / virtual cameras while in camera mode
+  useEffect(() => {
+    if (sourceMode !== 'camera' || !navigator.mediaDevices?.addEventListener) return;
+    const onDeviceChange = () => {
+      void enumerateClassifiedCameras().then((list) => setCameraDevices(list));
+    };
+    navigator.mediaDevices.addEventListener('devicechange', onDeviceChange);
+    return () => navigator.mediaDevices.removeEventListener('devicechange', onDeviceChange);
+  }, [sourceMode]);
 
   // Re-acquire screen wake lock if phone wakes / returns to tab during camera session
   useEffect(() => {
@@ -435,9 +744,11 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
       effectiveFps: number,
       sourceType: 'camera' | 'video',
     ) => {
+      const resolvedFps =
+        sourceType === 'camera' ? measuredFpsRef.current || effectiveFps : effectiveFps;
       const cfg: CalibrationConfig = {
         ...calibrationRef.current,
-        fps: effectiveFps,
+        fps: resolvedFps,
       };
       const client = visionClientRef.current;
       if (!client || client.isBusy()) return;
@@ -447,7 +758,15 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
       snapCanvas.width = 640;
       snapCanvas.height = 360;
       const snapCtx = snapCanvas.getContext('2d');
-      snapCtx?.drawImage(vid, 0, 0, 640, 360);
+      if (snapCtx) {
+        drawVideoSourceToCanvas(
+          snapCtx,
+          vid,
+          640,
+          360,
+          sourceType === 'camera' ? viewTransformRef.current : undefined,
+        );
+      }
 
       void client.analyzeFrame(snapCanvas, cfg, realTimeMs).then((vision) => {
         if (!vision) return;
@@ -654,7 +973,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
           const nativeFps =
             sourceMode === 'video'
               ? videoNativeFpsOverrideRef.current ?? probe?.detectedNativeFps ?? calibrationRef.current.fps
-              : calibrationRef.current.fps;
+              : measuredFpsRef.current || calibrationRef.current.fps;
           const playbackFps = sourceMode === 'video' ? probe?.playbackFps ?? 30 : nativeFps;
           const slowMoFactor =
             sourceMode === 'video' && nativeFps > playbackFps * 1.15 ? nativeFps / playbackFps : 1;
@@ -757,6 +1076,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
             liveOverlayRef.current,
             scaleCalibModeRef.current,
             scaleFirstTapRef.current,
+            { showFramingGrid: false, tiltDeg: null },
           );
 
           if (nowMs - lastUiUpdateMs > 120) {
@@ -774,9 +1094,44 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
           }
         } else {
           // Real phone camera OR uploaded Slow-Mo video
+          const activeOpt = activeCameraOptionRef.current;
+          const effHwZoom = cameraCapsRef.current.supportsHardwareZoom ? hardwareZoomRef.current : 1;
+          const totalZ =
+            Math.round(effHwZoom * viewTransformRef.current.softwareZoom * 100) / 100;
+          const cameraTag =
+            sourceMode === 'camera' && activeOpt
+              ? `${activeOpt.shortBadge} ${totalZ.toFixed(1)}×`
+              : undefined;
+          const overlayExtras = {
+            showFramingGrid: sourceMode === 'camera' && showFramingGridRef.current,
+            tiltDeg: sourceMode === 'camera' ? tiltDegRef.current : null,
+            cameraTag,
+          };
+
           const vid = videoRef.current;
           if (vid && vid.readyState >= 2) {
-            ctx.drawImage(vid, 0, 0, w, h);
+            const drawInfo = drawVideoSourceToCanvas(
+              ctx,
+              vid,
+              w,
+              h,
+              sourceMode === 'camera' ? viewTransformRef.current : undefined,
+            );
+            if (sourceMode === 'camera') {
+              if (drawInfo.aspectCropped !== aspectCroppedRef.current) {
+                aspectCroppedRef.current = drawInfo.aspectCropped;
+                setAspectCropped(drawInfo.aspectCropped);
+              }
+              if (
+                drawInfo.srcW > 0 &&
+                drawInfo.srcH > 0 &&
+                (drawInfo.srcW !== lastVideoDimRef.current.w ||
+                  drawInfo.srcH !== lastVideoDimRef.current.h)
+              ) {
+                lastVideoDimRef.current = { w: drawInfo.srcW, h: drawInfo.srcH };
+                setCameraVideoSize({ width: drawInfo.srcW, height: drawInfo.srcH });
+              }
+            }
 
             // Fallback frame analysis for browsers without requestVideoFrameCallback
             const hasRvfc =
@@ -790,7 +1145,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
                 const nativeFps =
                   sourceMode === 'video'
                     ? videoNativeFpsOverrideRef.current ?? probe?.detectedNativeFps ?? cfg.fps
-                    : cfg.fps;
+                    : measuredFpsRef.current || cfg.fps;
                 const playbackFps = sourceMode === 'video' ? probe?.playbackFps ?? 30 : nativeFps;
                 const slowMoFactor =
                   sourceMode === 'video' && nativeFps > playbackFps * 1.15
@@ -815,6 +1170,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
               liveOverlayRef.current,
               scaleCalibModeRef.current,
               scaleFirstTapRef.current,
+              overlayExtras,
             );
           } else {
             ctx.fillStyle = '#0D131B';
@@ -828,6 +1184,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
               liveOverlayRef.current,
               scaleCalibModeRef.current,
               scaleFirstTapRef.current,
+              overlayExtras,
             );
           }
         }
@@ -869,6 +1226,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
           });
           setScaleFirstTap(null);
           setScaleCalibMode(false);
+          setScaleStaleNote(null);
         } catch {
           setScaleFirstTap(pt);
         }
@@ -1010,10 +1368,18 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
   };
 
   const handleDistanceChange = (distanceM: number) => {
+    const baseFov = activeCameraOption?.estimatedHorizontalFovDeg ?? 66;
+    const hwZoom = sourceMode === 'camera' && cameraCaps.supportsHardwareZoom ? hardwareZoom : 1;
+    const swZoom = sourceMode === 'camera' ? viewTransform.softwareZoom : 1;
+    setScaleStaleNote(null);
     onUpdateCalibration({
       ...calibration,
       cameraDistanceM: distanceM,
-      pixelsPerMeter: Math.round(estimatePpmFromTripodDistance(distanceM, 640)),
+      pixelsPerMeter: Math.round(
+        sourceMode === 'camera'
+          ? estimateCameraPpm(distanceM, baseFov, hwZoom, swZoom, 640)
+          : estimatePpmFromTripodDistance(distanceM, 640),
+      ),
       scaleReference: null,
     });
   };
@@ -1025,6 +1391,84 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
     videoProbe && activeNativeFps > videoProbe.playbackFps * 1.15
       ? Math.round((activeNativeFps / Math.max(1, videoProbe.playbackFps)) * 10) / 10
       : 1;
+  const isCameraDirector = sourceMode === 'camera' && directorMode;
+
+  const sessionClipsList =
+    sessionSwings.length === 0 ? (
+      <div className="p-6 rounded-xl bg-[#131A22] border border-[#24303F] text-center text-sm text-[#8FA1B3]">
+        No swings captured in this session yet. Take a swing off the tee, import a Slow-Mo clip, or click Simulate Line Drive above.
+      </div>
+    ) : (
+      <div
+        className={`divide-y divide-[#24303F] overflow-hidden ${
+          isCameraDirector ? '' : 'rounded-xl bg-[#131A22] border border-[#24303F]'
+        }`}
+      >
+        {sessionSwings
+          .slice()
+          .reverse()
+          .slice(0, 6)
+          .map((clip) => (
+            <button
+              key={clip.id}
+              type="button"
+              onClick={() => onSelectSwingForReplay(clip.id)}
+              className="w-full min-h-[56px] px-4 py-3 flex items-center justify-between gap-4 text-left hover:bg-[#1A232E] transition-colors"
+            >
+              <div>
+                <div className="flex items-center gap-2 text-sm font-semibold text-[#F4F7FA]">
+                  <span className="font-mono-tabular">Swing #{clip.swingNumber}</span>
+                  <span className="text-[#8FA1B3] font-normal">·</span>
+                  <span
+                    className={
+                      clip.metrics.exitVelocityMph <= 0
+                        ? 'text-rose-300'
+                        : clip.metrics.isSweetSpot
+                          ? 'text-emerald-400'
+                          : 'text-[#CBD5E1]'
+                    }
+                  >
+                    {clip.metrics.exitVelocityMph > 0
+                      ? clip.metrics.battedBallType
+                      : 'Unmeasured'}
+                  </span>
+                  {(clip.sourceType === 'camera' || clip.sourceType === 'video') && (
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px] font-mono-tabular">
+                      VIDEO
+                    </span>
+                  )}
+                </div>
+                <div className="text-xs text-[#8FA1B3] font-mono-tabular mt-0.5">
+                  Bat {clip.metrics.batSpeedMph > 0 ? `${clip.metrics.batSpeedMph.toFixed(1)} mph` : '—'} ·
+                  Attack{' '}
+                  {clip.metrics.batSpeedMph > 0
+                    ? `${clip.metrics.attackAngleDeg >= 0 ? '+' : ''}${clip.metrics.attackAngleDeg.toFixed(1)}°`
+                    : '—'}{' '}
+                  · {clip.metrics.estimatedDistanceFt > 0 ? `${clip.metrics.estimatedDistanceFt} ft` : '—'}
+                </div>
+              </div>
+
+              <div className="text-right shrink-0">
+                <div className="text-base font-mono-tabular font-bold text-[#F4F7FA]">
+                  {clip.metrics.exitVelocityMph > 0 ? (
+                    <>
+                      {clip.metrics.exitVelocityMph.toFixed(1)}
+                      <span className="text-[11px] font-normal text-[#8FA1B3] ml-1">mph</span>
+                    </>
+                  ) : (
+                    <span className="text-xs text-rose-300">—</span>
+                  )}
+                </div>
+                <div className="text-xs font-mono-tabular text-amber-400">
+                  {clip.metrics.exitVelocityMph > 0
+                    ? `LA ${clip.metrics.launchAngleDeg.toFixed(1)}°`
+                    : 'Review clip'}
+                </div>
+              </div>
+            </button>
+          ))}
+      </div>
+    );
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-[1fr_360px] gap-6 items-start">
@@ -1128,6 +1572,10 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
             controls={false}
             onLoadedMetadata={() => {
               const vid = videoRef.current;
+              if (vid && sourceMode === 'camera' && vid.videoWidth > 0 && vid.videoHeight > 0) {
+                lastVideoDimRef.current = { w: vid.videoWidth, h: vid.videoHeight };
+                setCameraVideoSize({ width: vid.videoWidth, height: vid.videoHeight });
+              }
               if (vid && videoProbe && (vid.videoWidth || vid.duration)) {
                 setVideoProbe((prev) =>
                   prev
@@ -1425,151 +1873,125 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
         )}
 
         {sourceMode === 'camera' && cameraActive && (
-          <div className="p-4 rounded-xl bg-[#131A22] border border-[#24303F] space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="text-xs text-[#8FA1B3] flex flex-wrap items-center gap-2">
-                <span>
-                  Live rear sensor ·{' '}
-                  <span className="font-mono-tabular text-[#F4F7FA]">{measuredFps} fps</span>
-                </span>
-                {liveState.usingWorker && (
-                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[10px] font-mono-tabular">
-                    WORKER CV
-                  </span>
-                )}
-                {wakeLockActive && (
-                  <span className="px-1.5 py-0.5 rounded bg-[#0B0F14] border border-[#24303F] text-[#CBD5E1] text-[10px] font-mono-tabular flex items-center gap-1">
-                    <Zap className="w-3 h-3 text-amber-400" />
-                    SCREEN AWAKE
-                  </span>
-                )}
-              </div>
+          <>
+            <CameraDirectorPanel
+              devices={cameraDevices}
+              activeOption={activeCameraOption}
+              caps={cameraCaps}
+              videoSize={cameraVideoSize}
+              aspectCropped={aspectCropped}
+              measuredFps={measuredFps}
+              targetFps={targetCameraFps}
+              resolutionPreset={resolutionPreset}
+              hardwareZoom={hardwareZoom}
+              viewTransform={viewTransform}
+              focusLocked={focusLocked}
+              focusDistance={focusDistance}
+              fastShutterEnabled={fastShutterEnabled}
+              exposureComp={exposureComp}
+              torchEnabled={torchEnabled}
+              showFramingGrid={showFramingGrid}
+              tiltDeg={tiltDeg}
+              needsMotionPermission={needsMotionPermission}
+              directorMode={directorMode}
+              usingWorker={liveState.usingWorker}
+              wakeLockActive={wakeLockActive}
+              probingFps={probingFps}
+              probeNote={probeNote}
+              scaleStaleNote={scaleStaleNote}
+              onSelectDevice={handleSelectDevice}
+              onFlipFacing={handleFlipFacing}
+              onRescanDevices={handleRescanDevices}
+              onChangeTargetFps={handleChangeTargetFps}
+              onProbeMaxFps={() => void handleProbeMaxFps()}
+              onChangeResolution={handleChangeResolution}
+              onChangeCombinedZoom={(z) => void handleChangeCombinedZoom(z)}
+              onChangeViewTransform={setViewTransform}
+              onToggleFocusLock={() => void applyCameraFocusLock(!focusLocked)}
+              onChangeFocusDistance={(d) => void handleChangeFocusDistance(d)}
+              onToggleFastShutter={() => void applyFastShutter(!fastShutterEnabled)}
+              onChangeExposureComp={(ev) => void handleChangeExposureComp(ev)}
+              onToggleTorch={() => void handleToggleTorch()}
+              onToggleFramingGrid={() => setShowFramingGrid((v) => !v)}
+              onRequestTiltPermission={() => void handleRequestTiltPermission()}
+              onToggleDirectorMode={() => setDirectorMode((v) => !v)}
+              onResetSensor={() => void startLiveCamera()}
+            />
 
-              <div className="flex flex-wrap items-center gap-2">
-                {cameraCaps.supportsFocusLock && (
+            {directorMode && (
+              <div className="px-4 py-3 rounded-xl bg-[#131A22] border border-[#24303F] flex flex-wrap items-center justify-between gap-2.5 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Tv className={`w-4 h-4 ${tvPaired ? 'text-emerald-400' : 'text-[#8FA1B3]'}`} />
+                  <span className="font-semibold text-[#F4F7FA]">TV Live Director</span>
+                  {tvPaired ? (
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[10px] font-mono-tabular">
+                      PAIRED
+                    </span>
+                  ) : (
+                    <span className="text-[#8FA1B3]">Phone acts as tripod controller</span>
+                  )}
+                  <span className="text-[#475569]">·</span>
+                  <span className="font-mono-tabular text-[#CBD5E1]">
+                    {calibration.pixelsPerMeter} px/m{calibration.scaleReference ? ' (2-tap)' : ' (est)'}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => void applyCameraFocusLock(!focusLocked)}
-                    className={`min-h-[38px] px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors ${
-                      focusLocked
-                        ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
-                        : 'bg-[#1A232E] border-[#24303F] text-[#CBD5E1] hover:bg-[#24303F]'
+                    onClick={() => {
+                      setScaleFirstTap(null);
+                      setScaleCalibMode((m) => !m);
+                    }}
+                    className={`min-h-[34px] px-2.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 transition-colors ${
+                      scaleCalibMode
+                        ? 'bg-amber-500 text-[#0B0F14] border-amber-500 font-semibold'
+                        : 'bg-[#0B0F14] border-[#24303F] text-[#CBD5E1] hover:border-[#3B4C63]'
                     }`}
                   >
-                    <Focus className="w-3.5 h-3.5" />
-                    {focusLocked ? 'Focus Locked' : 'Lock Focus'}
+                    <Ruler className="w-3.5 h-3.5" />
+                    {scaleCalibMode ? 'Tap 2 Points…' : '2-Tap Scale'}
                   </button>
-                )}
-                {cameraCaps.supportsFastShutter && (
-                  <button
-                    type="button"
-                    onClick={() => void applyFastShutter(!fastShutterEnabled)}
-                    className={`min-h-[38px] px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-colors ${
-                      fastShutterEnabled
-                        ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
-                        : 'bg-[#1A232E] border-[#24303F] text-[#CBD5E1] hover:bg-[#24303F]'
-                    }`}
-                  >
-                    <Sun className="w-3.5 h-3.5" />
-                    {fastShutterEnabled ? 'Fast Shutter On' : 'Fast Shutter'}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => void startLiveCamera()}
-                  className="min-h-[38px] px-3 py-1.5 rounded-lg bg-[#1A232E] border border-[#24303F] text-xs font-medium text-[#F4F7FA] flex items-center gap-1.5 hover:bg-[#24303F]"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  Reset Sensor
-                </button>
+                  {!tvPaired && onOpenTvPair && (
+                    <button
+                      type="button"
+                      onClick={onOpenTvPair}
+                      className="min-h-[34px] px-2.5 rounded-lg bg-sky-500/15 border border-sky-500/40 text-sky-300 font-medium inline-flex items-center gap-1.5 hover:bg-sky-500/25"
+                    >
+                      <Tv className="w-3.5 h-3.5" />
+                      Pair Fire TV
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
-          </div>
+            )}
+          </>
         )}
 
         {/* Recent Captured Swings Strip */}
-        <div className="space-y-2.5">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-[#F4F7FA]">
-              Session Clips ({sessionSwings.length})
-            </h2>
-            <span className="text-xs text-[#8FA1B3]">
-              Select any clip for slow-motion frame review
-            </span>
+        {isCameraDirector ? (
+          <details className="rounded-xl bg-[#131A22] border border-[#24303F] overflow-hidden">
+            <summary className="list-none cursor-pointer px-4 py-3 flex items-center justify-between text-xs hover:bg-[#1A232E] transition-colors">
+              <span className="font-semibold text-[#F4F7FA]">
+                Session Clips ({sessionSwings.length})
+              </span>
+              <span className="text-[#8FA1B3]">Tap to expand clip list</span>
+            </summary>
+            <div className="border-t border-[#24303F]">{sessionClipsList}</div>
+          </details>
+        ) : (
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-[#F4F7FA]">
+                Session Clips ({sessionSwings.length})
+              </h2>
+              <span className="text-xs text-[#8FA1B3]">
+                Select any clip for slow-motion frame review
+              </span>
+            </div>
+            {sessionClipsList}
           </div>
-
-          {sessionSwings.length === 0 ? (
-            <div className="p-6 rounded-xl bg-[#131A22] border border-[#24303F] text-center text-sm text-[#8FA1B3]">
-              No swings captured in this session yet. Take a swing off the tee, import a Slow-Mo clip, or click Simulate Line Drive above.
-            </div>
-          ) : (
-            <div className="divide-y divide-[#24303F] rounded-xl bg-[#131A22] border border-[#24303F] overflow-hidden">
-              {sessionSwings
-                .slice()
-                .reverse()
-                .slice(0, 6)
-                .map((clip) => (
-                  <button
-                    key={clip.id}
-                    type="button"
-                    onClick={() => onSelectSwingForReplay(clip.id)}
-                    className="w-full min-h-[56px] px-4 py-3 flex items-center justify-between gap-4 text-left hover:bg-[#1A232E] transition-colors"
-                  >
-                    <div>
-                      <div className="flex items-center gap-2 text-sm font-semibold text-[#F4F7FA]">
-                        <span className="font-mono-tabular">Swing #{clip.swingNumber}</span>
-                        <span className="text-[#8FA1B3] font-normal">·</span>
-                        <span
-                          className={
-                            clip.metrics.exitVelocityMph <= 0
-                              ? 'text-rose-300'
-                              : clip.metrics.isSweetSpot
-                                ? 'text-emerald-400'
-                                : 'text-[#CBD5E1]'
-                          }
-                        >
-                          {clip.metrics.exitVelocityMph > 0
-                            ? clip.metrics.battedBallType
-                            : 'Unmeasured'}
-                        </span>
-                        {(clip.sourceType === 'camera' || clip.sourceType === 'video') && (
-                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px] font-mono-tabular">
-                            VIDEO
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-xs text-[#8FA1B3] font-mono-tabular mt-0.5">
-                        Bat {clip.metrics.batSpeedMph > 0 ? `${clip.metrics.batSpeedMph.toFixed(1)} mph` : '—'} ·
-                        Attack{' '}
-                        {clip.metrics.batSpeedMph > 0
-                          ? `${clip.metrics.attackAngleDeg >= 0 ? '+' : ''}${clip.metrics.attackAngleDeg.toFixed(1)}°`
-                          : '—'}{' '}
-                        · {clip.metrics.estimatedDistanceFt > 0 ? `${clip.metrics.estimatedDistanceFt} ft` : '—'}
-                      </div>
-                    </div>
-
-                    <div className="text-right shrink-0">
-                      <div className="text-base font-mono-tabular font-bold text-[#F4F7FA]">
-                        {clip.metrics.exitVelocityMph > 0 ? (
-                          <>
-                            {clip.metrics.exitVelocityMph.toFixed(1)}
-                            <span className="text-[11px] font-normal text-[#8FA1B3] ml-1">mph</span>
-                          </>
-                        ) : (
-                          <span className="text-xs text-rose-300">—</span>
-                        )}
-                      </div>
-                      <div className="text-xs font-mono-tabular text-amber-400">
-                        {clip.metrics.exitVelocityMph > 0
-                          ? `LA ${clip.metrics.launchAngleDeg.toFixed(1)}°`
-                          : 'Review clip'}
-                      </div>
-                    </div>
-                  </button>
-                ))}
-            </div>
-          )}
-        </div>
+        )}
       </div>
 
       {/* Right Telemetry, Calibration & Activity Log Column */}
@@ -1776,21 +2198,33 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
               {calibration.scaleReference && (
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
+                    const baseFov = activeCameraOption?.estimatedHorizontalFovDeg ?? 66;
+                    const hwZoom =
+                      sourceMode === 'camera' && cameraCaps.supportsHardwareZoom
+                        ? hardwareZoom
+                        : 1;
+                    const swZoom = sourceMode === 'camera' ? viewTransform.softwareZoom : 1;
+                    setScaleStaleNote(null);
                     onUpdateCalibration({
                       ...calibration,
                       pixelsPerMeter: Math.round(
-                        estimatePpmFromTripodDistance(calibration.cameraDistanceM, 640),
+                        sourceMode === 'camera'
+                          ? estimateCameraPpm(calibration.cameraDistanceM, baseFov, hwZoom, swZoom, 640)
+                          : estimatePpmFromTripodDistance(calibration.cameraDistanceM, 640),
                       ),
                       scaleReference: null,
-                    })
-                  }
+                    });
+                  }}
                   className="min-h-[38px] px-2.5 rounded-lg bg-[#131A22] border border-[#24303F] text-[11px] text-[#8FA1B3] hover:text-[#F4F7FA]"
                 >
                   Reset
                 </button>
               )}
             </div>
+            {scaleStaleNote && sourceMode !== 'camera' && (
+              <p className="text-[11px] text-amber-300/90 leading-snug">{scaleStaleNote}</p>
+            )}
           </div>
 
           <div>
@@ -1917,6 +2351,12 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
   );
 };
 
+interface TripodOverlayExtras {
+  showFramingGrid?: boolean;
+  tiltDeg?: number | null;
+  cameraTag?: string;
+}
+
 function drawTripodCalibrationOverlay(
   ctx: CanvasRenderingContext2D,
   w: number,
@@ -1926,12 +2366,80 @@ function drawTripodCalibrationOverlay(
   live: LiveOverlayTelemetry,
   scaleCalibMode: boolean,
   scaleFirstTap: Point2D | null,
+  extras?: TripodOverlayExtras,
 ): void {
   const teeX = cfg.teePoint.x * w;
   const teeY = cfg.teePoint.y * h;
   const dir = cfg.launchDirection === 'right' ? 1 : -1;
 
   ctx.save();
+
+  // Rule-of-thirds grid, batter stance guide & level horizon indicator (Tripod Camera Director)
+  if (extras?.showFramingGrid) {
+    ctx.strokeStyle = 'rgba(244, 247, 250, 0.14)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(w / 3, 0);
+    ctx.lineTo(w / 3, h);
+    ctx.moveTo((2 * w) / 3, 0);
+    ctx.lineTo((2 * w) / 3, h);
+    ctx.moveTo(0, h / 3);
+    ctx.lineTo(w, h / 3);
+    ctx.moveTo(0, (2 * h) / 3);
+    ctx.lineTo(w, (2 * h) / 3);
+    ctx.stroke();
+
+    // Batter stance guide box behind tee relative to launch direction
+    const boxW = w * 0.18;
+    const boxH = h * 0.56;
+    const boxX = dir > 0 ? Math.max(12, teeX - w * 0.24) : Math.min(w - boxW - 12, teeX + w * 0.06);
+    const boxY = Math.max(24, teeY - h * 0.22);
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
+    ctx.setLineDash([6, 4]);
+    ctx.strokeRect(boxX, boxY, boxW, boxH);
+    ctx.setLineDash([]);
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.68)';
+    ctx.font = '600 9px "JetBrains Mono", monospace';
+    ctx.fillText('BATTER ZONE', boxX + 6, boxY + 13);
+
+    // Horizon tilt gauge across center line
+    if (extras.tiltDeg !== null && extras.tiltDeg !== undefined) {
+      const tilt = extras.tiltDeg;
+      const isLevel = Math.abs(tilt) <= 1.5;
+      const tiltColor = isLevel ? '#10B981' : '#F59E0B';
+      const rad = (tilt * Math.PI) / 180;
+      const span = 56;
+      ctx.save();
+      ctx.translate(w / 2, h / 2);
+      ctx.strokeStyle = 'rgba(244, 247, 250, 0.25)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(-span, 0);
+      ctx.lineTo(span, 0);
+      ctx.stroke();
+      ctx.rotate(-rad);
+      ctx.strokeStyle = tiltColor;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(-span + 10, 0);
+      ctx.lineTo(span - 10, 0);
+      ctx.stroke();
+      ctx.restore();
+
+      const tiltLabel = `${isLevel ? 'LEVEL' : 'TILT'} ${tilt >= 0 ? '+' : ''}${tilt.toFixed(1)}°`;
+      ctx.font = '600 10px "JetBrains Mono", monospace';
+      const badgeW = ctx.measureText(tiltLabel).width + 14;
+      const badgeX = w / 2 - badgeW / 2;
+      const badgeY = h - 34;
+      ctx.fillStyle = 'rgba(11, 15, 20, 0.8)';
+      ctx.fillRect(badgeX, badgeY, badgeW, 20);
+      ctx.strokeStyle = tiltColor;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(badgeX, badgeY, badgeW, 20);
+      ctx.fillStyle = tiltColor;
+      ctx.fillText(tiltLabel, badgeX + 7, badgeY + 13);
+    }
+  }
 
   // Subtle perpendicular plumb & horizontal strike-plane guides
   ctx.strokeStyle = 'rgba(244, 247, 250, 0.16)';
@@ -2050,7 +2558,8 @@ function drawTripodCalibrationOverlay(
 
   // Top calibration ribbon inside viewport
   const scaleTag = cfg.scaleReference ? `${cfg.pixelsPerMeter} px/m (2-TAP)` : `${cfg.pixelsPerMeter} px/m`;
-  const ribbonText = `90° TRIPOD · ${cfg.cameraDistanceM.toFixed(1)}m · ${scaleTag}`;
+  const lensPrefix = extras?.cameraTag ? `${extras.cameraTag} · ` : '';
+  const ribbonText = `${lensPrefix}90° TRIPOD · ${cfg.cameraDistanceM.toFixed(1)}m · ${scaleTag}`;
   ctx.font = '500 11px "JetBrains Mono", monospace';
   const ribbonW = ctx.measureText(ribbonText).width + 18;
   ctx.fillStyle = 'rgba(11, 15, 20, 0.76)';

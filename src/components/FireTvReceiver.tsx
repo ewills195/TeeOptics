@@ -452,6 +452,11 @@ export const FireTvReceiver: React.FC = () => {
               Receiving clip {Math.round(transferProgress * 100)}%
             </span>
           )}
+          {liveStatus?.cameraSummary && (
+            <span className="px-2 py-0.5 rounded bg-[#131A22] border border-[#24303F] text-amber-200">
+              {liveStatus.cameraSummary}
+            </span>
+          )}
           {liveStatus && (
             <span>
               {liveStatus.fps} fps · {liveStatus.sourceMode.toUpperCase()}
