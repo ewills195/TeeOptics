@@ -248,6 +248,7 @@ export interface TvLiveStatusPayload {
   sourceMode: CameraSourceMode;
   teeLocation: HittingSession['teeLocation'];
   updatedAtMs: number;
+  cameraSummary?: string;
 }
 
 export interface TvSessionSnapshotPayload {
@@ -270,4 +271,52 @@ export interface TvSyncDiagnostics {
   maxUsersLocked: boolean;
   lastTransferBytes: number;
   lastLatencyMs: number | null;
+}
+
+export type CameraFacing = 'environment' | 'user' | 'external';
+
+export type CameraLensCategory = 'regular' | 'ultrawide' | 'telephoto' | 'front' | 'auxiliary';
+
+export type CameraResolutionPreset = '720p' | '1080p' | '480p';
+
+export interface CameraDeviceOption {
+  deviceId: string;
+  groupId: string;
+  rawLabel: string;
+  friendlyLabel: string;
+  shortBadge: string;
+  facing: CameraFacing;
+  lensCategory: CameraLensCategory;
+  estimatedHorizontalFovDeg: number;
+  sortOrder: number;
+}
+
+export interface CameraTrackCapabilitiesSummary {
+  supportsHardwareZoom: boolean;
+  minZoom: number;
+  maxZoom: number;
+  stepZoom: number;
+  supportsTorch: boolean;
+  supportsFocusLock: boolean;
+  supportsFocusDistance: boolean;
+  minFocusDistance: number;
+  maxFocusDistance: number;
+  stepFocusDistance: number;
+  supportsFastShutter: boolean;
+  minExposureTime?: number;
+  maxExposureTime?: number;
+  supportsExposureComp: boolean;
+  minExposureComp: number;
+  maxExposureComp: number;
+  stepExposureComp: number;
+  maxReportedFps: number;
+  reportedWidth: number;
+  reportedHeight: number;
+}
+
+export interface CameraViewTransform {
+  softwareZoom: number; // 1.0 .. 3.0
+  panX: number; // -1 .. +1
+  panY: number; // -1 .. +1
+  mirrorHorizontal: boolean;
 }

@@ -662,6 +662,8 @@ function PhoneApp() {
             onStartNewSession={(loc) => handleStartNewSession(loc)}
             teeLocation={activeSession?.teeLocation ?? 'Middle'}
             onLiveStatusChange={handleLiveStatusChange}
+            tvPaired={tvPaired}
+            onOpenTvPair={() => setTvPairOpen(true)}
           />
         )}
 
