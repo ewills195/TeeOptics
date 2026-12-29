@@ -27,6 +27,7 @@ import type {
   PlayerProfile,
   Point2D,
   SwingClip,
+  TvLiveStatusPayload,
   VideoProbeMetadata,
 } from '../types/baseball';
 import { TeeActivityClassifier } from '../engine/activityClassifier';
@@ -60,6 +61,7 @@ interface CaptureStudioProps {
   onUpdateTeeLocation: (teeLocation: 'Middle' | 'Inside' | 'Outside' | 'High' | 'Low') => void;
   onStartNewSession: (teeLocation: 'Middle' | 'Inside' | 'Outside' | 'High' | 'Low') => void;
   teeLocation: 'Middle' | 'Inside' | 'Outside' | 'High' | 'Low';
+  onLiveStatusChange?: (status: TvLiveStatusPayload) => void;
 }
 
 interface LiveRingFrame {
@@ -112,6 +114,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
   onUpdateTeeLocation,
   onStartNewSession,
   teeLocation,
+  onLiveStatusChange,
 }) => {
   const [sourceMode, setSourceMode] = useState<CameraSourceMode>('simulator');
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -213,6 +216,36 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
   const frameRingRef = useRef<LiveRingFrame[]>([]);
   const pendingPostFramesRef = useRef<number>(0);
   const pendingSwingMetaRef = useRef<{ contactTimeMs: number; blurPx: number } | null>(null);
+
+  const onLiveStatusChangeRef = useRef(onLiveStatusChange);
+  onLiveStatusChangeRef.current = onLiveStatusChange;
+  const lastStatusEmitRef = useRef<{ key: string; atMs: number }>({ key: '', atMs: 0 });
+
+  useEffect(() => {
+    const emitter = onLiveStatusChangeRef.current;
+    if (!emitter) return;
+    const now = Date.now();
+    const lockoutBucket = Math.ceil(liveState.cooldownRemainingMs / 250);
+    const key = `${liveState.classification}|${liveState.label}|${lockoutBucket}|${sourceMode}|${calibration.fps}|${teeLocation}`;
+    const isTransition = key !== lastStatusEmitRef.current.key;
+    if (!isTransition && now - lastStatusEmitRef.current.atMs < 250) {
+      return;
+    }
+    lastStatusEmitRef.current = { key, atMs: now };
+    emitter({
+      classification: liveState.classification,
+      label: liveState.label,
+      detail: liveState.detail,
+      teeEnergy: liveState.teeEnergy,
+      boxEnergy: liveState.boxEnergy,
+      cooldownRemainingMs: liveState.cooldownRemainingMs,
+      flickerCompensated: liveState.flickerCompensated,
+      fps: calibration.fps,
+      sourceMode,
+      teeLocation,
+      updatedAtMs: now,
+    });
+  }, [liveState, sourceMode, calibration.fps, teeLocation]);
 
   // Terminate worker cleanly on unmount
   useEffect(() => {

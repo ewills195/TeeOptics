@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { BarChart3, Camera, Film, Monitor, User } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BarChart3, Camera, Film, Monitor, Tv, User } from 'lucide-react';
 import type {
   ActivityEvent,
   CalibrationConfig,
@@ -7,6 +7,11 @@ import type {
   OverlaySettings,
   PlayerProfile,
   SwingClip,
+  TvConnectionState,
+  TvLiveStatusPayload,
+  TvPrivacySettings,
+  TvSessionSnapshotPayload,
+  TvSyncDiagnostics,
 } from './types/baseball';
 import {
   loadPersistedState,
@@ -15,11 +20,19 @@ import {
 } from './store/storage';
 import { loadClipFrames, saveClipFrames } from './store/clipStorage';
 import { computeSessionSummary } from './engine/analytics';
+import {
+  formatProfileForTv,
+  normalizePairingCode,
+  parsePairingCodeFromHash,
+  TvSyncSession,
+} from './engine/tvSync';
 import { CaptureStudio } from './components/CaptureStudio';
 import { ReplayAnalyzer } from './components/ReplayAnalyzer';
 import { SessionReportView } from './components/SessionReportView';
 import { ProfileProgressView } from './components/ProfileProgressView';
 import { HdmiDisplayOverlay } from './components/HdmiDisplayOverlay';
+import { FireTvReceiver } from './components/FireTvReceiver';
+import { TvPairModal } from './components/TvPairModal';
 import { OfflineIndicator } from './components/PWAInstallButton';
 
 type ActiveTab = 'capture' | 'replay' | 'session' | 'progress';
@@ -32,7 +45,30 @@ const DEFAULT_OVERLAYS: OverlaySettings = {
   showTripodGrid: true,
 };
 
+const INITIAL_TV_DIAGNOSTICS: TvSyncDiagnostics = {
+  transport: 'none',
+  encryptedSignaling: true,
+  dtlsVerified: false,
+  maxUsersLocked: true,
+  lastTransferBytes: 0,
+  lastLatencyMs: null,
+};
+
+function isTvModeUrl(): boolean {
+  if (typeof window === 'undefined') return false;
+  return new URLSearchParams(window.location.search).get('mode') === 'tv';
+}
+
 export default function App() {
+  // Mount standalone volatile-RAM TV receiver when `?mode=tv` is present
+  // so the Fire TV never reads or writes phone localStorage / IndexedDB.
+  if (isTvModeUrl()) {
+    return <FireTvReceiver />;
+  }
+  return <PhoneApp />;
+}
+
+function PhoneApp() {
   const [appState, setAppState] = useState<PersistedAppState>(() => loadPersistedState());
   const [activeTab, setActiveTab] = useState<ActiveTab>('capture');
   const [selectedSwingId, setSelectedSwingId] = useState<string | null>(null);
@@ -41,6 +77,23 @@ export default function App() {
   const [hdmiOpen, setHdmiOpen] = useState<boolean>(false);
   const [activityEvents, setActivityEvents] = useState<ActivityEvent[]>([]);
   const [hydratingClipId, setHydratingClipId] = useState<string | null>(null);
+
+  // Fire TV real-time encrypted sync state
+  const [tvPairOpen, setTvPairOpen] = useState<boolean>(false);
+  const [tvCode, setTvCode] = useState<string | null>(null);
+  const [tvConnState, setTvConnState] = useState<TvConnectionState>('disconnected');
+  const [tvConnDetail, setTvConnDetail] = useState<string>(
+    'Open TeeOptics on your Fire TV (?mode=tv) and enter the 8-character pairing code.',
+  );
+  const [tvDiagnostics, setTvDiagnostics] = useState<TvSyncDiagnostics>(INITIAL_TV_DIAGNOSTICS);
+  const [tvTransferProgress, setTvTransferProgress] = useState<number | null>(null);
+  const [tvPrivacy, setTvPrivacy] = useState<TvPrivacySettings>({
+    maskPlayerName: false,
+    includeVideoFrames: true,
+  });
+
+  const tvSessionRef = useRef<TvSyncSession | null>(null);
+  const latestLiveStatusRef = useRef<TvLiveStatusPayload | null>(null);
 
   // Persist profiles, sessions & calibration on change
   useEffect(() => {
@@ -72,6 +125,152 @@ export default function App() {
     }
     return activeSession;
   }, [inspectedSessionId, profileSessions, activeSession]);
+
+  const activeSwings = activeSession?.swings ?? [];
+  const latestClipForHdmi =
+    activeSwings.find((s) => s.id === selectedSwingId) ??
+    activeSwings[activeSwings.length - 1] ??
+    null;
+  const activeSummary = useMemo(
+    () => computeSessionSummary(activeSwings),
+    [activeSwings],
+  );
+
+  const buildTvSnapshot = useCallback((): TvSessionSnapshotPayload => {
+    return {
+      profileLabel: formatProfileForTv(activeProfile, tvPrivacy.maskPlayerName),
+      bats: activeProfile.bats,
+      batSpec: activeProfile.batSpec,
+      sessionLabel: activeSession?.label ?? 'Live Cage Session',
+      teeLocation: activeSession?.teeLocation ?? 'Middle',
+      summary: activeSummary,
+      recentExitVelos: activeSwings.map((s) => s.metrics.exitVelocityMph),
+      overlays,
+      latestClipId: latestClipForHdmi?.id ?? null,
+      updatedAtMs: Date.now(),
+    };
+  }, [activeProfile, activeSession, activeSummary, activeSwings, overlays, latestClipForHdmi, tvPrivacy.maskPlayerName]);
+
+  const buildTvSnapshotRef = useRef(buildTvSnapshot);
+  buildTvSnapshotRef.current = buildTvSnapshot;
+  const latestClipRef = useRef(latestClipForHdmi);
+  latestClipRef.current = latestClipForHdmi;
+  const tvPrivacyRef = useRef(tvPrivacy);
+  tvPrivacyRef.current = tvPrivacy;
+
+  const pushClipToTv = useCallback((clip: SwingClip) => {
+    const sync = tvSessionRef.current;
+    if (!sync || sync.getState() !== 'paired') return;
+    void sync
+      .sendClip(clip, {
+        includeVideoFrames: tvPrivacyRef.current.includeVideoFrames,
+      })
+      .finally(() => {
+        setTvTransferProgress(null);
+      });
+  }, []);
+
+  const connectToTv = useCallback(async (rawCode: string) => {
+    const valid = normalizePairingCode(rawCode);
+    if (!valid) {
+      setTvConnState('error');
+      setTvConnDetail('Enter a valid 8-character pairing code (XXXX-XXXX).');
+      return;
+    }
+
+    if (tvSessionRef.current) {
+      await tvSessionRef.current.disconnect();
+      tvSessionRef.current = null;
+    }
+
+    setTvCode(valid);
+    setTvTransferProgress(null);
+
+    const sync = new TvSyncSession('phone', valid, {
+      onStateChange: (next, detail) => {
+        if (tvSessionRef.current !== sync) return;
+        setTvConnState(next);
+        if (detail) setTvConnDetail(detail);
+        if (next === 'paired') {
+          void sync.sendSession(buildTvSnapshotRef.current());
+          if (latestLiveStatusRef.current) {
+            void sync.sendStatus(latestLiveStatusRef.current);
+          }
+          if (latestClipRef.current) {
+            void sync
+              .sendClip(latestClipRef.current, {
+                includeVideoFrames: tvPrivacyRef.current.includeVideoFrames,
+              })
+              .finally(() => setTvTransferProgress(null));
+          }
+        }
+      },
+      onDiagnosticsChange: (diag) => {
+        if (tvSessionRef.current !== sync) return;
+        setTvDiagnostics(diag);
+      },
+      onTransferProgress: (progress, direction) => {
+        if (tvSessionRef.current !== sync || direction !== 'send') return;
+        setTvTransferProgress(progress >= 1 ? null : Math.max(0, Math.min(1, progress)));
+      },
+      onSyncRequested: () => {
+        if (tvSessionRef.current !== sync) return;
+        void sync.sendSession(buildTvSnapshotRef.current());
+        if (latestLiveStatusRef.current) {
+          void sync.sendStatus(latestLiveStatusRef.current);
+        }
+        if (latestClipRef.current) {
+          void sync
+            .sendClip(latestClipRef.current, {
+              includeVideoFrames: tvPrivacyRef.current.includeVideoFrames,
+            })
+            .finally(() => setTvTransferProgress(null));
+        }
+      },
+    });
+
+    tvSessionRef.current = sync;
+    await sync.connect();
+  }, []);
+
+  const disconnectTv = useCallback(async () => {
+    const sync = tvSessionRef.current;
+    tvSessionRef.current = null;
+    setTvTransferProgress(null);
+    setTvCode(null);
+    setTvDiagnostics(INITIAL_TV_DIAGNOSTICS);
+    setTvConnState('disconnected');
+    setTvConnDetail('Disconnected from Fire TV.');
+    if (sync) {
+      await sync.disconnect();
+    }
+  }, []);
+
+  // Auto-pair when opened via TV QR code (`#pair=XXXX-XXXX`), then immediately strip the secret hash
+  useEffect(() => {
+    const hashCode = parsePairingCodeFromHash(window.location.hash);
+    if (!hashCode) return;
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    setTvPairOpen(true);
+    void connectToTv(hashCode);
+  }, [connectToTv]);
+
+  // Clean up TV sync session on unmount
+  useEffect(() => {
+    return () => {
+      const sync = tvSessionRef.current;
+      tvSessionRef.current = null;
+      if (sync) {
+        void sync.disconnect();
+      }
+    };
+  }, []);
+
+  // Push updated session snapshots whenever paired and summary/profile/overlays/privacy change
+  useEffect(() => {
+    if (tvConnState !== 'paired' || !tvSessionRef.current) return;
+    void tvSessionRef.current.sendSession(buildTvSnapshot());
+  }, [tvConnState, buildTvSnapshot]);
 
   // Lazily hydrate real video/camera frames from IndexedDB when selected after a page reload
   useEffect(() => {
@@ -140,10 +339,13 @@ export default function App() {
     [],
   );
 
+  const pendingCapturedClipIdRef = useRef<string | null>(null);
+
   const handleSwingCaptured = useCallback(
     (clip: SwingClip, event: ActivityEvent) => {
       setActivityEvents((prev) => [event, ...prev].slice(0, 30));
       setSelectedSwingId(clip.id);
+      pendingCapturedClipIdRef.current = clip.id;
       if (
         (clip.sourceType === 'camera' || clip.sourceType === 'video') &&
         clip.frames.length > 0
@@ -166,6 +368,34 @@ export default function App() {
     },
     [ensureActiveSession],
   );
+
+  useEffect(() => {
+    const pendingId = pendingCapturedClipIdRef.current;
+    if (!pendingId) return;
+    const found = activeSwings.find((s) => s.id === pendingId);
+    if (!found) return;
+    pendingCapturedClipIdRef.current = null;
+    pushClipToTv(found);
+  }, [activeSwings, pushClipToTv]);
+
+  const handleSelectSwing = useCallback(
+    (clipId: string) => {
+      setSelectedSwingId(clipId);
+      const found = activeSwings.find((s) => s.id === clipId);
+      if (found) {
+        pushClipToTv(found);
+      }
+    },
+    [activeSwings, pushClipToTv],
+  );
+
+  const handleLiveStatusChange = useCallback((status: TvLiveStatusPayload) => {
+    latestLiveStatusRef.current = status;
+    const sync = tvSessionRef.current;
+    if (sync && sync.getState() === 'paired') {
+      void sync.sendStatus(status);
+    }
+  }, []);
 
   const handleNonSwingEvent = useCallback((event: ActivityEvent) => {
     setActivityEvents((prev) => [event, ...prev].slice(0, 30));
@@ -336,16 +566,6 @@ export default function App() {
     });
   }, []);
 
-  const activeSwings = activeSession?.swings ?? [];
-  const latestClipForHdmi =
-    activeSwings.find((s) => s.id === selectedSwingId) ??
-    activeSwings[activeSwings.length - 1] ??
-    null;
-  const activeSummary = useMemo(
-    () => computeSessionSummary(activeSwings),
-    [activeSwings],
-  );
-
   const navItems: { id: ActiveTab; label: string; icon: typeof Camera }[] = [
     { id: 'capture', label: 'Capture', icon: Camera },
     { id: 'replay', label: 'Replay', icon: Film },
@@ -353,11 +573,13 @@ export default function App() {
     { id: 'progress', label: 'Progress', icon: User },
   ];
 
+  const tvPaired = tvConnState === 'paired';
+
   return (
     <div className="min-h-dvh bg-[#0B0F14] text-[#F4F7FA] flex flex-col">
       {/* Strictly 3-Zone Top Bar (52px mobile / 60px desktop) */}
       <header className="sticky top-0 z-30 h-[52px] md:h-[60px] bg-[#0B0F14]/95 backdrop-blur-md border-b border-[#24303F]">
-        <div className="max-w-7xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-8">
+        <div className="max-w-7xl mx-auto h-full px-3 sm:px-6 flex items-center justify-between gap-3 sm:gap-8">
           {/* Zone 1: Single text element wordmark */}
           <button
             type="button"
@@ -392,15 +614,30 @@ export default function App() {
             })}
           </nav>
 
-          {/* Zone 3: 1 Primary Action (HDMI External Display Output) */}
-          <div className="flex items-center shrink-0">
+          {/* Zone 3: Fire TV Live Pairing + HDMI External Display Output */}
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setTvPairOpen(true)}
+              className={`min-h-[38px] md:min-h-[40px] px-2.5 sm:px-3.5 rounded-xl border text-xs font-semibold transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                tvPaired
+                  ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-300 hover:bg-emerald-500/25'
+                  : 'bg-[#131A22] border-[#24303F] text-[#F4F7FA] hover:bg-[#1A232E]'
+              }`}
+            >
+              <Tv className="w-3.5 h-3.5 shrink-0" />
+              <span className="sm:hidden">{tvPaired ? 'Live' : 'TV'}</span>
+              <span className="hidden sm:inline">{tvPaired ? 'TV Live' : 'Pair TV'}</span>
+            </button>
+
             <button
               type="button"
               onClick={() => setHdmiOpen(true)}
-              className="min-h-[38px] md:min-h-[40px] px-3.5 md:px-4 rounded-xl bg-amber-500 text-[#0B0F14] text-xs font-semibold hover:bg-amber-400 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              className="min-h-[38px] md:min-h-[40px] px-2.5 sm:px-4 rounded-xl bg-amber-500 text-[#0B0F14] text-xs font-semibold hover:bg-amber-400 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
-              <Monitor className="w-3.5 h-3.5" />
-              HDMI View
+              <Monitor className="w-3.5 h-3.5 shrink-0" />
+              <span className="sm:hidden">HDMI</span>
+              <span className="hidden sm:inline">HDMI View</span>
             </button>
           </div>
         </div>
@@ -418,12 +655,13 @@ export default function App() {
             onSwingCaptured={handleSwingCaptured}
             onNonSwingEvent={handleNonSwingEvent}
             onSelectSwingForReplay={(clipId) => {
-              setSelectedSwingId(clipId);
+              handleSelectSwing(clipId);
               setActiveTab('replay');
             }}
             onUpdateTeeLocation={handleUpdateTeeLocation}
             onStartNewSession={(loc) => handleStartNewSession(loc)}
             teeLocation={activeSession?.teeLocation ?? 'Middle'}
+            onLiveStatusChange={handleLiveStatusChange}
           />
         )}
 
@@ -431,7 +669,7 @@ export default function App() {
           <ReplayAnalyzer
             swings={activeSwings}
             selectedSwingId={selectedSwingId}
-            onSelectSwing={setSelectedSwingId}
+            onSelectSwing={handleSelectSwing}
             overlays={overlays}
             onUpdateOverlays={setOverlays}
             onOpenHdmi={() => setHdmiOpen(true)}
@@ -451,7 +689,7 @@ export default function App() {
               setActiveTab('capture');
             }}
             onInspectSwing={(clipId) => {
-              setSelectedSwingId(clipId);
+              handleSelectSwing(clipId);
               setActiveTab('replay');
             }}
           />
@@ -509,6 +747,30 @@ export default function App() {
           onClose={() => setHdmiOpen(false)}
         />
       )}
+
+      {/* Fire TV Real-Time Pairing Modal */}
+      <TvPairModal
+        open={tvPairOpen}
+        onClose={() => setTvPairOpen(false)}
+        connState={tvConnState}
+        connDetail={tvConnDetail}
+        activeCode={tvCode}
+        diagnostics={tvDiagnostics}
+        transferProgress={tvTransferProgress}
+        privacy={tvPrivacy}
+        hasLatestClip={Boolean(latestClipForHdmi)}
+        onChangePrivacy={setTvPrivacy}
+        onConnect={(code) => void connectToTv(code)}
+        onDisconnect={() => void disconnectTv()}
+        onResendLatest={() => {
+          if (latestClipForHdmi) pushClipToTv(latestClipForHdmi);
+        }}
+        onClearTv={() => {
+          if (tvSessionRef.current) {
+            void tvSessionRef.current.sendClearTv();
+          }
+        }}
+      />
 
       <OfflineIndicator />
     </div>
