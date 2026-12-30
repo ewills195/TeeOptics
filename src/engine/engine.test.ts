@@ -7,9 +7,17 @@ import {
   computeAttackAngleDeg,
   computeBallTrajectory,
   computeBatSpeedMph,
+  computeEffectiveRollingShutterMs,
   computeSmashFactor,
   estimateCarryDistanceFt,
   getFrameRateAssessment,
+  REGULATION_BASEBALL_DIAMETER_M,
+  REGULATION_BASEBALL_MASS_KG,
+  SOFTBALL_11_DIAMETER_M,
+  SOFTBALL_11_MASS_KG,
+  SOFTBALL_12_DIAMETER_M,
+  SOFTBALL_12_MASS_KG,
+  solveMultiFrameBallTrajectory,
 } from './physics';
 import { TeeActivityClassifier } from './activityClassifier';
 import { computeProfileProgress, computeSessionSummary } from './analytics';
@@ -280,4 +288,245 @@ test('session summary and longitudinal profile progress compute trends accuratel
   assert.equal(progress.totalSwings, 4);
   assert.equal(progress.exitVeloTrendMph, 6);
   assert.equal(progress.allTimePeakExitVelo, 94);
+});
+
+test('multi-frame RANSAC recovers EV within ±1.5 mph under sub-frame impact offset and rejects single-frame EV', () => {
+  const ppm = 200;
+  const teePoint = { x: 0.25, y: 0.65 };
+  const trueEvMph = 92;
+  const trueAngleDeg = 18;
+  const speedMps = trueEvMph / 2.236936;
+  const rad = (trueAngleDeg * Math.PI) / 180;
+  const vx = speedMps * Math.cos(rad);
+  const vy = speedMps * Math.sin(rad);
+
+  for (const fps of [120, 60] as const) {
+    const dt = 1 / fps;
+    const halfFrameOffsetSec = dt * 0.5; // Ball struck halfway between frame 0 and frame 1!
+    const readoutMs = computeEffectiveRollingShutterMs(fps, 12);
+    const frameCount = fps === 120 ? 8 : 5;
+
+    const frames = Array.from({ length: frameCount }, (_, idx) => {
+      const frameT = (idx + 1) * dt;
+      // Solve fixed-point y for rolling-shutter sampling time
+      let yNorm = teePoint.y;
+      for (let iter = 0; iter < 5; iter++) {
+        const flightT = halfFrameOffsetSec + idx * dt + yNorm * (readoutMs / 1000) - teePoint.y * (readoutMs / 1000);
+        const yM = vy * flightT - 0.5 * 9.81 * flightT * flightT;
+        yNorm = teePoint.y - (yM * ppm) / 360;
+      }
+      const flightT = halfFrameOffsetSec + idx * dt + (yNorm - teePoint.y) * (readoutMs / 1000);
+      const xM = vx * flightT;
+      const ballX = teePoint.x + (xM * ppm) / 640;
+
+      // Inject a bright bat/tee outlier with higher naive confidence so RANSAC must reject it
+      const outlier = {
+        x1: teePoint.x + 0.08,
+        y1: teePoint.y - 0.05,
+        x2: teePoint.x + 0.08,
+        y2: teePoint.y - 0.2,
+        cx: teePoint.x + 0.08,
+        cy: teePoint.y - 0.12,
+        lengthPx: 38,
+        angleDeg: 85, // Steep bat sweep perpendicular to trajectory
+        aspectRatio: 3.1,
+        pixelCount: 160,
+        confidence: 0.95,
+      };
+      const trueBall = {
+        x1: ballX - 0.015,
+        y1: yNorm + 0.008,
+        x2: ballX + 0.015,
+        y2: yNorm - 0.008,
+        cx: ballX,
+        cy: yNorm,
+        lengthPx: fps === 60 ? 28 : 16,
+        angleDeg: trueAngleDeg,
+        aspectRatio: fps === 60 ? 2.1 : 1.5,
+        pixelCount: 28,
+        confidence: 0.82,
+      };
+
+      return {
+        tSec: frameT,
+        frameIndex: idx,
+        candidates: [outlier, trueBall],
+      };
+    });
+
+    const fit = solveMultiFrameBallTrajectory({
+      frames,
+      teePoint,
+      fps,
+      pixelsPerMeter: ppm,
+      launchDirection: 'right',
+      frameWidthPx: 640,
+      frameHeightPx: 360,
+      rollingShutterMs: readoutMs,
+    });
+
+    assert.equal(fit.measurementConfidence, 'high', `Expected high confidence at ${fps}fps, got ${fit.measurementConfidence}`);
+    assert.equal(fit.inlierCount, frameCount);
+    assert.ok(
+      Math.abs(fit.exitVelocityMph - trueEvMph) <= 1.5,
+      `At ${fps}fps expected ~${trueEvMph} mph (±1.5), got ${fit.exitVelocityMph}`,
+    );
+    assert.ok(
+      Math.abs(fit.launchAngleDeg - trueAngleDeg) <= 1.5,
+      `At ${fps}fps expected ~${trueAngleDeg} deg (±1.5), got ${fit.launchAngleDeg}`,
+    );
+  }
+
+  // Single-frame (teePoint -> frame 1) delta MUST be refused by buildSwingMetrics
+  const singleFrameMetrics = buildSwingMetrics({
+    barrelPoints: [
+      { x: 0.15, y: 0.65 },
+      { x: 0.24, y: 0.64 },
+    ],
+    ballPoints: [teePoint, { x: 0.31, y: 0.61 }],
+    teePoint,
+    fps: 120,
+    pixelsPerMeter: ppm,
+    launchDirection: 'right',
+  });
+  assert.equal(singleFrameMetrics.exitVelocityMph, 0);
+  assert.equal(singleFrameMetrics.measurementConfidence, 'low');
+  assert.ok((singleFrameMetrics.confidenceReasons?.length ?? 0) > 0);
+});
+
+test('RANSAC rejects misaligned elongated streaks (|theta - atan2(vy, vx)| >= 18 deg when aspectRatio > 1.8)', () => {
+  const ppm = 200;
+  const dt = 1 / 120;
+  const vx = 38;
+  const vy = 12;
+  const trueAngle = (Math.atan2(vy, vx) * 180) / Math.PI;
+
+  const frames = [0, 1, 2, 3].map((i) => {
+    const t = (i + 1) * dt;
+    const xM = vx * t;
+    const yM = vy * t - 0.5 * 9.81 * t * t;
+    const cx = 0.25 + (xM * ppm) / 640;
+    const cy = 0.6 - (yM * ppm) / 360;
+    // On frame 2, put a misaligned elongated bat streak right on top of the ball path (>18 deg off)
+    const misaligned =
+      i === 2
+        ? [
+            {
+              x1: cx,
+              y1: cy,
+              x2: cx,
+              y2: cy,
+              cx,
+              cy,
+              lengthPx: 30,
+              angleDeg: trueAngle + 35,
+              aspectRatio: 2.5,
+              pixelCount: 40,
+              confidence: 0.99,
+            },
+          ]
+        : [
+            {
+              x1: cx,
+              y1: cy,
+              x2: cx,
+              y2: cy,
+              cx,
+              cy,
+              lengthPx: 22,
+              angleDeg: trueAngle,
+              aspectRatio: 2.2,
+              pixelCount: 30,
+              confidence: 0.85,
+            },
+          ];
+    return { tSec: t, frameIndex: i, candidates: misaligned };
+  });
+
+  const fit = solveMultiFrameBallTrajectory({
+    frames,
+    fps: 120,
+    pixelsPerMeter: ppm,
+    launchDirection: 'right',
+    rollingShutterMs: 0,
+  });
+  assert.equal(fit.inlierCount, 3, 'Frame 2 misaligned elongated streak must be rejected');
+  assert.equal(fit.measurementConfidence, 'high');
+});
+
+test('camera roll correction and RK4 aerodynamic carry handle baseball vs 11"/12" softballs', () => {
+  const ppm = 200;
+  const dt = 1 / 120;
+  const rollDeg = 6; // Clockwise camera tilt
+  const rollRad = (rollDeg * Math.PI) / 180;
+  const speedMps = 40;
+  const trueWorldAngleDeg = 20;
+  const rad = (trueWorldAngleDeg * Math.PI) / 180;
+  const vxW = speedMps * Math.cos(rad);
+  const vyW = speedMps * Math.sin(rad);
+
+  const makeRolledFrames = (dir: 1 | -1) =>
+    [1, 2, 3, 4].map((i) => {
+      const t = i * dt;
+      const wx = dir * vxW * t;
+      const wy = vyW * t - 0.5 * 9.81 * t * t;
+      // Rotate world vector by +rollRad to simulate CW-tilted camera sensor
+      const imgDx = wx * Math.cos(rollRad) - wy * Math.sin(rollRad);
+      const imgDyUp = wx * Math.sin(rollRad) + wy * Math.cos(rollRad);
+      return {
+        tSec: t,
+        frameIndex: i,
+        candidates: [
+          {
+            x1: 0,
+            y1: 0,
+            x2: 0,
+            y2: 0,
+            cx: 0.5 + (imgDx * ppm) / 640,
+            cy: 0.6 - (imgDyUp * ppm) / 360,
+            lengthPx: 14,
+            angleDeg: 0,
+            aspectRatio: 1.3,
+            pixelCount: 25,
+            confidence: 0.85,
+          },
+        ],
+      };
+    });
+
+  const rightFit = solveMultiFrameBallTrajectory({
+    frames: makeRolledFrames(1),
+    fps: 120,
+    pixelsPerMeter: ppm,
+    launchDirection: 'right',
+    rollingShutterMs: 0,
+    cameraRollDeg: rollDeg,
+  });
+  const leftFit = solveMultiFrameBallTrajectory({
+    frames: makeRolledFrames(-1),
+    fps: 120,
+    pixelsPerMeter: ppm,
+    launchDirection: 'left',
+    rollingShutterMs: 0,
+    cameraRollDeg: rollDeg,
+  });
+  assert.equal(rightFit.rollCorrected, true);
+  assert.ok(Math.abs(rightFit.launchAngleDeg - 20) < 0.8, `Right roll-corrected LA expected ~20, got ${rightFit.launchAngleDeg}`);
+  assert.ok(Math.abs(leftFit.launchAngleDeg - 20) < 0.8, `Left roll-corrected LA expected ~20, got ${leftFit.launchAngleDeg}`);
+
+  // RK4 drag + Magnus carry: larger lower-density softball experiences greater drag deceleration than baseball
+  const baseballCarry = estimateCarryDistanceFt(90, 26, {
+    ballDiameterM: REGULATION_BASEBALL_DIAMETER_M,
+    ballMassKg: REGULATION_BASEBALL_MASS_KG,
+  });
+  const softball11Carry = estimateCarryDistanceFt(90, 26, {
+    ballDiameterM: SOFTBALL_11_DIAMETER_M,
+    ballMassKg: SOFTBALL_11_MASS_KG,
+  });
+  const softball12Carry = estimateCarryDistanceFt(90, 26, {
+    ballDiameterM: SOFTBALL_12_DIAMETER_M,
+    ballMassKg: SOFTBALL_12_MASS_KG,
+  });
+  assert.ok(baseballCarry > softball11Carry && softball11Carry > softball12Carry,
+    `Expected baseball (${baseballCarry}ft) > 11" (${softball11Carry}ft) > 12" (${softball12Carry}ft)`);
 });

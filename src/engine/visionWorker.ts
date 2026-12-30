@@ -4,6 +4,7 @@ import { TeeVisionTracker, type VisionFrameResult } from './visionTracker';
 
 type WorkerRequest =
   | { type: 'reset' }
+  | { type: 'configure'; width: number; height: number }
   | {
       type: 'analyze';
       id: number;
@@ -26,6 +27,10 @@ function ensureOffscreen(w: number, h: number): OffscreenCanvasRenderingContext2
   if (!offscreen) {
     offscreen = new OffscreenCanvas(w, h);
     offCtx = offscreen.getContext('2d', { willReadFrequently: true });
+  } else if (offscreen.width !== w || offscreen.height !== h) {
+    offscreen.width = w;
+    offscreen.height = h;
+    offCtx = offscreen.getContext('2d', { willReadFrequently: true });
   }
   return offCtx;
 }
@@ -34,6 +39,12 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
   if (msg.type === 'reset') {
     tracker.reset();
+    return;
+  }
+
+  if (msg.type === 'configure') {
+    tracker.setProcessingSize(msg.width, msg.height);
+    ensureOffscreen(msg.width, msg.height);
     return;
   }
 

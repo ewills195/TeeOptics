@@ -16,6 +16,17 @@ export type ClipSourceType = 'camera' | 'video' | 'simulator' | 'historical';
 
 export type MeasurementConfidence = 'high' | 'medium' | 'low' | 'unmeasured';
 
+export type BallColorMode = 'white' | 'yellow' | 'auto';
+
+export type SlowMoRateOverride = 'auto' | '1x' | '4x' | '8x';
+
+export interface MeasurementConfidenceDetails {
+  level: 'high' | 'medium' | 'low';
+  inlierCount: number;
+  rmsResidualPx: number;
+  reasons: string[];
+}
+
 export interface Point2D {
   x: number; // Normalized 0..1 relative to frame width
   y: number; // Normalized 0..1 relative to frame height
@@ -41,8 +52,22 @@ export interface CalibrationConfig {
   fps: number;
   /** Whether ball exits to the right (+x) or left (-x) in the camera view */
   launchDirection: 'right' | 'left';
-  /** Baseball diameter in meters (regulation = 0.0735m / 2.90 in) */
+  /** Ball diameter in meters (regulation baseball = 0.0735m / 2.90 in, 11" softball = 0.0889m, 12" softball = 0.097m) */
   ballDiameterM: number;
+  /** Color profile for ball segmentation ('white' baseball, 'yellow' optic-yellow softball/cage ball, or 'auto') */
+  ballColorMode?: BallColorMode;
+  /** Optional ball mass in kg (inferred from ballDiameterM when omitted) */
+  ballMassKg?: number;
+  /** Optional normalized X boundary (0..1) of the hitting net to suppress net ripple and rebounds */
+  netBoundaryX?: number;
+  /** Canonical calibrated reference width in pixels (default 640) */
+  referenceWidthPx?: number;
+  /** Optional canonical calibrated reference height in pixels (defaults to referenceWidthPx * height/width) */
+  referenceHeightPx?: number;
+  /** Clockwise camera roll in degrees for roll-corrected launch angle */
+  cameraRollDeg?: number;
+  /** Optional toggle for native-resolution ROI refinement when source frames are 720p+ */
+  enableHighResRoi?: boolean;
   /** Optional two-tap on-screen scale reference (e.g. 30" tee stem or 33" bat) */
   scaleReference?: ScaleCalibrationReference | null;
   /** Typical mobile CMOS rolling-shutter readout duration from top to bottom row (ms) */
@@ -58,7 +83,7 @@ export interface BallStreakDetection {
   /** Centroid of the detected blob/streak */
   cx: number;
   cy: number;
-  /** Major-axis length scaled to canonical 640px frame width */
+  /** Major-axis length scaled to canonical reference frame width */
   lengthPx: number;
   /** Angle of the streak in degrees relative to horizontal launch direction */
   angleDeg: number;
@@ -68,6 +93,10 @@ export interface BallStreakDetection {
   pixelCount: number;
   /** Heuristic detection confidence 0..1 */
   confidence: number;
+  /** Raw candidate score used for ranking top-K candidates */
+  score?: number;
+  /** Minor-axis thickness scaled to canonical reference frame width */
+  minorPx?: number;
 }
 
 export interface FrameTelemetry {
@@ -82,6 +111,7 @@ export interface FrameTelemetry {
   batterBoxEnergy: number;
   /** Optical debug metadata for filmstrip inspection */
   ballStreak?: BallStreakDetection | null;
+  ballCandidates?: BallStreakDetection[];
   teeBallPresent?: boolean;
   globalLumaMean?: number;
   flickerCompensated?: boolean;
@@ -110,6 +140,10 @@ export interface SwingMetrics {
   motionBlurCompensated: boolean;
   /** Explicit reliability signal so UI never presents fabricated fallback numbers */
   measurementConfidence?: MeasurementConfidence;
+  measurementConfidenceDetails?: MeasurementConfidenceDetails;
+  inlierCount?: number;
+  rmsResidualPx?: number;
+  confidenceReasons?: string[];
   measurementNotes?: string;
   rollingShutterCorrected?: boolean;
   magnusLiftIncluded?: boolean;
@@ -152,6 +186,8 @@ export interface VideoProbeMetadata {
   probeMethod: 'mp4-container' | 'video-callback' | 'fallback';
   decodeEngine: 'webcodecs' | 'video-frame-callback';
   containerCodec?: string;
+  /** Exact per-sample presentation timestamps parsed from MP4 stts/ctts (seconds) */
+  sampleTimestampsSec?: number[];
 }
 
 export interface ActivityEvent {
@@ -298,6 +334,8 @@ export interface CameraTrackCapabilitiesSummary {
   stepZoom: number;
   supportsTorch: boolean;
   supportsFocusLock: boolean;
+  supportsExposureLock?: boolean;
+  supportsWhiteBalanceLock?: boolean;
   supportsFocusDistance: boolean;
   minFocusDistance: number;
   maxFocusDistance: number;

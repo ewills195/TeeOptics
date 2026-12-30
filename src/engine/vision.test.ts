@@ -8,10 +8,15 @@ import {
   estimateCarryDistanceFt,
   fitParabolicBallTrajectory,
   REGULATION_BASEBALL_DIAMETER_M,
+  SOFTBALL_11_DIAMETER_M,
 } from './physics';
-import { TeeVisionTracker } from './visionTracker';
+import { isBaseballColoredPixel, TeeVisionTracker } from './visionTracker';
 import { TeeActivityClassifier } from './activityClassifier';
-import { probeMp4Buffer } from './slowMoDecoder';
+import {
+  mapMediaTimestampsToRealTimeSec,
+  probeMp4Buffer,
+  resolveSlowMoTiming,
+} from './slowMoDecoder';
 
 const TEST_CONFIG: CalibrationConfig = {
   teePoint: { x: 0.35, y: 0.6 },
@@ -364,4 +369,260 @@ test('probeMp4Buffer detects 240fps Android Slow-Mo metadata inside a 30fps play
   assert.equal(probed.width, 1280);
   assert.equal(probed.height, 720);
   assert.equal(probed.codec, 'avc1');
+  assert.ok(Array.isArray(probed.sampleTimestampsSec) && probed.sampleTimestampsSec.length === 300);
+});
+
+function drawRect(
+  buf: Uint8ClampedArray,
+  width: number,
+  height: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  r: number,
+  g: number,
+  b: number,
+): void {
+  for (let y = Math.max(0, Math.floor(y0)); y <= Math.min(height - 1, Math.ceil(y1)); y++) {
+    for (let x = Math.max(0, Math.floor(x0)); x <= Math.min(width - 1, Math.ceil(x1)); x++) {
+      const p = (y * width + x) * 4;
+      buf[p] = r;
+      buf[p + 1] = g;
+      buf[p + 2] = b;
+    }
+  }
+}
+
+test('bright silver bat barrel sweeping through launch cone loses cleanly to baseball and emits top-K candidates', () => {
+  const tracker = new TeeVisionTracker(320, 180);
+  const w = 320;
+  const h = 180;
+  const teeX = Math.round(TEST_CONFIG.teePoint.x * w);
+  const teeY = Math.round(TEST_CONFIG.teePoint.y * h);
+  const config: CalibrationConfig = {
+    ...TEST_CONFIG,
+    netBoundaryX: 0.78, // Exclude bright hitting-net ripple beyond x=0.78
+  };
+
+  // Establish stationary background + ball on tee
+  for (let i = 0; i < 3; i++) {
+    const f = makeRgbaFrame(w, h, 35);
+    drawDisc(f, w, h, teeX, teeY, 4, 240, 240, 240);
+    tracker.analyzeRgbaBuffer(f, w, h, config, i * 8.33);
+  }
+  const allocsAfterWarmup = tracker.getScratchAllocationCount();
+
+  // Hit frame containing:
+  // 1) Large misaligned silver bat barrel (elongated steep vertical sweep, >22 deg off radial -> hard-rejected)
+  // 2) Large aligned bright silver sleeve/barrel (huge area & thick minor axis -> penalized)
+  // 3) Small crisp baseball moving along ~15 deg launch vector -> MUST win cleanly
+  // 4) Bright hitting-net ripple beyond netBoundaryX -> ignored completely
+  const fHit = makeRgbaFrame(w, h, 35);
+  // Misaligned steep silver bat barrel
+  drawStreak(fHit, w, h, teeX + 18, teeY - 2, teeX + 26, teeY - 36, 4, 245);
+  // Oversized thick aligned silver barrel/sleeve further out
+  drawRect(fHit, w, h, teeX + 75, teeY - 34, teeX + 115, teeY - 10, 245, 245, 245);
+  // Actual baseball (radius ~3.7 px at 320w)
+  const ballX = teeX + 46;
+  const ballY = teeY - 12;
+  drawDisc(fHit, w, h, ballX, ballY, 4, 242, 242, 242);
+  // Hitting-net ripple beyond netBoundaryX (0.78 * 320 = 249.6)
+  drawDisc(fHit, w, h, 285, teeY - 15, 5, 250, 250, 250);
+
+  const res = tracker.analyzeRgbaBuffer(fHit, w, h, config, 3 * 8.33);
+  // Zero-GC: scratch buffers must not reallocate across steady-state frames
+  assert.equal(tracker.getScratchAllocationCount(), allocsAfterWarmup);
+  assert.ok(res.ballStreak !== null, 'Baseball candidate should be detected');
+  assert.ok(Array.isArray(res.ballCandidates) && res.ballCandidates.length >= 1 && res.ballCandidates.length <= 4);
+
+  // Winner must be the baseball, NOT the bat barrel, sleeve, or net ripple
+  const winX = res.ballStreak!.cx * w;
+  const winY = res.ballStreak!.cy * h;
+  assert.ok(
+    Math.hypot(winX - ballX, winY - ballY) < 4,
+    `Expected baseball near (${ballX}, ${ballY}), got (${winX.toFixed(1)}, ${winY.toFixed(1)})`,
+  );
+  // Ensure no candidate came from beyond netBoundaryX
+  for (const cand of res.ballCandidates) {
+    assert.ok(cand.cx <= 0.79, `Net ripple beyond netBoundaryX should be ignored, got cx=${cand.cx}`);
+  }
+});
+
+test('bottom-strip foot motion does not perturb flickerGain and 15% LED flicker works for white and yellow balls', () => {
+  const w = 320;
+  const h = 180;
+  const teeX = Math.round(TEST_CONFIG.teePoint.x * w);
+  const teeY = Math.round(TEST_CONFIG.teePoint.y * h);
+
+  // A) White ball with huge bright shoes/foot stride sweeping across bottom 10% strip
+  const whiteTracker = new TeeVisionTracker(w, h);
+  const baseFrame = makeRgbaFrame(w, h, 80);
+  drawDisc(baseFrame, w, h, teeX, teeY, 6, 238, 238, 238);
+  const baseRes = whiteTracker.analyzeRgbaBuffer(baseFrame, w, h, { ...TEST_CONFIG, ballColorMode: 'white' }, 0);
+
+  const footFrame = makeRgbaFrame(w, h, 80);
+  drawDisc(footFrame, w, h, teeX, teeY, 6, 238, 238, 238);
+  // Paint bright white shoe/stride block across entire bottom 10% strip
+  drawRect(footFrame, w, h, 0, Math.floor(h * 0.9), w - 1, h - 1, 255, 255, 255);
+  const footRes = whiteTracker.analyzeRgbaBuffer(footFrame, w, h, { ...TEST_CONFIG, ballColorMode: 'white' }, 16.67);
+  assert.ok(
+    Math.abs(footRes.globalLumaMean - baseRes.globalLumaMean) < 1.0,
+    `Bottom-strip foot motion must not perturb ambient luma: base=${baseRes.globalLumaMean}, foot=${footRes.globalLumaMean}`,
+  );
+  assert.equal(footRes.flickerCompensated, false);
+
+  // B) Optic-yellow ball under 15% LED flicker trough (raw RGB dimmed by 0.85x)
+  const yellowTracker = new TeeVisionTracker(w, h);
+  const brightYellow = makeRgbaFrame(w, h, 90);
+  drawDisc(brightYellow, w, h, teeX, teeY, 6, 220, 210, 55);
+  const y0 = yellowTracker.analyzeRgbaBuffer(brightYellow, w, h, { ...TEST_CONFIG, ballColorMode: 'yellow' }, 0);
+  assert.equal(y0.observation.teeBallPresent, true);
+
+  // Dim frame by 15% (ambient 90 -> 76.5, ball RGB 220,210,55 -> 187,178,47)
+  const dimYellow = makeRgbaFrame(w, h, 76);
+  drawDisc(dimYellow, w, h, teeX, teeY, 6, 187, 178, 47);
+  const y1 = yellowTracker.analyzeRgbaBuffer(dimYellow, w, h, { ...TEST_CONFIG, ballColorMode: 'yellow' }, 16.67);
+  assert.equal(y1.flickerCompensated, true);
+  assert.equal(y1.observation.teeBallPresent, true, 'Flicker-compensated gain must preserve yellow ball detection');
+
+  // Direct RGB gate check: raw dim yellow (148, 138, 40) fails without gain, passes with gain=1.18
+  assert.equal(isBaseballColoredPixel(148, 138, 40, 160, 168, 1.0, 'yellow'), false);
+  assert.equal(isBaseballColoredPixel(148, 138, 40, 170, 168, 1.18, 'yellow'), true);
+  // White mode rejects pure yellow pixel; yellow mode rejects pure neutral white pixel
+  assert.equal(isBaseballColoredPixel(220, 210, 55, 200, 168, 1.0, 'white'), false);
+  assert.equal(isBaseballColoredPixel(220, 220, 220, 220, 168, 1.0, 'yellow'), false);
+});
+
+test('non-16:9 4:3 aspect ratio scaling, 11-inch optic-yellow softball, and 720p ROI crop work accurately', () => {
+  // 4:3 frame (480x360) with default referenceWidthPx=640 => refH MUST preserve 480x360 aspect ratio (480)
+  const w = 480;
+  const h = 360;
+  const tracker = new TeeVisionTracker(w, h);
+  const softballConfig: CalibrationConfig = {
+    teePoint: { x: 0.35, y: 0.6 },
+    cameraDistanceM: 2.5,
+    pixelsPerMeter: 200,
+    handedness: 'RHH',
+    fps: 120,
+    launchDirection: 'right',
+    ballDiameterM: SOFTBALL_11_DIAMETER_M, // 0.0889m (11" optic-yellow softball)
+    ballColorMode: 'yellow',
+  };
+
+  const teeX = Math.round(softballConfig.teePoint.x * w);
+  const teeY = Math.round(softballConfig.teePoint.y * h);
+  // Expected diameter at 480px width (scaleToProc=0.75): 0.0889 * 200 * 0.75 = 13.3px => radius ~6.7px
+  const f0 = makeRgbaFrame(w, h, 35);
+  drawDisc(f0, w, h, teeX, teeY, 7, 230, 225, 45);
+  const r0 = tracker.analyzeRgbaBuffer(f0, w, h, softballConfig, 0);
+  assert.equal(r0.observation.teeBallPresent, true);
+
+  // Move ball equal pixels right and up (+60, -60) => TRUE 45 deg launch angle on 4:3 square pixels!
+  const f1 = makeRgbaFrame(w, h, 35);
+  drawDisc(f1, w, h, teeX + 60, teeY - 60, 7, 230, 225, 45);
+  const r1 = tracker.analyzeRgbaBuffer(f1, w, h, softballConfig, 16.67);
+  assert.equal(r1.observation.forwardBallTrajectory, true);
+  assert.ok(r1.ballStreak !== null);
+  assert.ok(
+    Math.abs(r1.ballStreak!.angleDeg - 45) < 4,
+    `Expected ~45 deg on 4:3 square pixels (no vertical squash), got ${r1.ballStreak!.angleDeg}`,
+  );
+  // Distance in proc px = hypot(60, 60) = 84.85 px -> ref px (640/480) = 113.14 px -> /200 = 0.5657m -> /0.01667s = 33.93 m/s = 75.9 mph
+  assert.ok(
+    Math.abs(r1.observation.ballExitSpeedMph - 75.9) < 5.0,
+    `Expected ~75.9 mph on 4:3 aspect ratio, got ${r1.observation.ballExitSpeedMph}`,
+  );
+
+  // Verify high-res ROI rect helper on 1280x720 vs sub-720p
+  assert.equal(tracker.computeHighResRoiRect(640, 360, softballConfig), null);
+  const roi720 = tracker.computeHighResRoiRect(1280, 720, softballConfig);
+  assert.ok(roi720 !== null && roi720.sw <= 640 && roi720.sh <= 360 && roi720.sx >= 0 && roi720.sy >= 0);
+});
+
+test('pre-impact barrel window extends slightly past teePoint.x and rejects floor/leg stride motion', () => {
+  const w = 320;
+  const h = 180;
+  const tracker = new TeeVisionTracker(w, h);
+  const teeX = Math.round(TEST_CONFIG.teePoint.x * w);
+  const teeY = Math.round(TEST_CONFIG.teePoint.y * h);
+
+  // Frame 0: ball on tee
+  const f0 = makeRgbaFrame(w, h, 35);
+  drawDisc(f0, w, h, teeX, teeY, 5, 240, 240, 240);
+  tracker.analyzeRgbaBuffer(f0, w, h, TEST_CONFIG, 0);
+
+  // Frame 1: ONLY low floor/leg motion below tee (dyNorm > 0.18) -> must NOT trigger barrel tip
+  const fLeg = makeRgbaFrame(w, h, 35);
+  drawDisc(fLeg, w, h, teeX, teeY, 5, 240, 240, 240);
+  drawRect(fLeg, w, h, teeX - 80, teeY + Math.round(h * 0.19), teeX - 20, teeY + Math.round(h * 0.22), 200, 200, 200);
+  const rLeg = tracker.analyzeRgbaBuffer(fLeg, w, h, TEST_CONFIG, 8.33);
+  assert.equal(rLeg.detectedBarrelTip, null, 'Low floor/leg stride motion should be rejected');
+
+  // Frame 2: barrel sweeping slightly past teePoint.x (+0.02 * width) at tee height -> captured!
+  const fBat = makeRgbaFrame(w, h, 35);
+  drawDisc(fBat, w, h, teeX, teeY, 5, 240, 240, 240);
+  drawRect(fBat, w, h, teeX - 18, teeY - 6, teeX + Math.round(w * 0.025), teeY + 6, 220, 220, 220);
+  const rBat = tracker.analyzeRgbaBuffer(fBat, w, h, TEST_CONFIG, 16.67);
+  assert.ok(rBat.detectedBarrelTip !== null, 'Pre-impact barrel sweeping slightly past teePoint.x should be detected');
+  assert.ok(rBat.detectedBarrelTip!.x >= TEST_CONFIG.teePoint.x - 0.03);
+});
+
+test('probeMp4Buffer extracts stts + ctts timestamps and resolveSlowMoTiming supports 1x/4x/8x OEM overrides', () => {
+  const hdlrPayload = new Uint8Array(24);
+  hdlrPayload.set([0x76, 0x69, 0x64, 0x65], 8);
+  const hdlr = makeBox('hdlr', hdlrPayload);
+
+  // timescale = 90000, 4 samples with delta = 3000 (30fps)
+  const mdhdPayload = new Uint8Array(24);
+  const mdhdView = new DataView(mdhdPayload.buffer);
+  mdhdView.setUint32(12, 90000, false);
+  mdhdView.setUint32(16, 12000, false);
+  const mdhd = makeBox('mdhd', mdhdPayload);
+
+  const sttsPayload = new Uint8Array(16);
+  const sttsView = new DataView(sttsPayload.buffer);
+  sttsView.setUint32(4, 1, false);
+  sttsView.setUint32(8, 4, false);
+  sttsView.setUint32(12, 3000, false);
+  const stts = makeBox('stts', sttsPayload);
+
+  // ctts version 0 with valid B-frame reordering offsets [3000, 9000, 0, 0]
+  const cttsPayload = new Uint8Array(40);
+  const cttsView = new DataView(cttsPayload.buffer);
+  cttsView.setUint32(4, 4, false);
+  const offsets = [3000, 9000, 0, 0];
+  offsets.forEach((off, i) => {
+    cttsView.setUint32(8 + i * 8, 1, false);
+    cttsView.setUint32(12 + i * 8, off, false);
+  });
+  const ctts = makeBox('ctts', cttsPayload);
+
+  const stbl = makeBox('stbl', concatBytes(stts, ctts));
+  const minf = makeBox('minf', stbl);
+  const mdia = makeBox('mdia', concatBytes(hdlr, mdhd, minf));
+  const trak = makeBox('trak', mdia);
+  const moov = makeBox('moov', trak);
+  const mp4 = concatBytes(makeBox('ftyp', new Uint8Array(12)), moov);
+
+  // No capture.fps metadata tag (typical Android OEM slow-mo muxed at 30fps)
+  const probed = probeMp4Buffer(
+    mp4.buffer.slice(mp4.byteOffset, mp4.byteOffset + mp4.byteLength) as ArrayBuffer,
+  );
+  assert.equal(probed.playbackFps, 30);
+  assert.equal(probed.detectedNativeFps, 30);
+  // DTS [0, 3000, 6000, 9000] + CTS [3000, 9000, 0, 0] => PTS [3000, 12000, 6000, 9000] sorted [3000, 6000, 9000, 12000]
+  assert.deepEqual(probed.sampleTimestampsSec, [0, 0.033333, 0.066667, 0.1]);
+
+  const r1x = resolveSlowMoTiming({ probe: probed, rateOverride: '1x' });
+  const r4x = resolveSlowMoTiming({ probe: probed, rateOverride: '4x' });
+  const r8x = resolveSlowMoTiming({ probe: probed, rateOverride: '8x' });
+  assert.equal(r1x.nativeFps, 30);
+  assert.equal(r4x.nativeFps, 120);
+  assert.equal(r4x.slowMoFactor, 4);
+  assert.equal(r8x.nativeFps, 240);
+  assert.equal(r8x.slowMoFactor, 8);
+
+  const realTimes = mapMediaTimestampsToRealTimeSec([0, 0.033333, 0.066667], r4x.slowMoFactor);
+  assert.ok(Math.abs(realTimes[1] - 0.008333) < 0.0001);
 });

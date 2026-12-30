@@ -1,4 +1,5 @@
 import type {
+  BallColorMode,
   BallStreakDetection,
   CalibrationConfig,
   CapturedFrame,
@@ -13,6 +14,8 @@ export interface VisionFrameResult {
   detectedBallPos: Point2D | null;
   detectedTeeBallPos: Point2D | null;
   ballStreak: BallStreakDetection | null;
+  /** Top-K ball/streak candidates sorted descending by score for multi-frame RANSAC disambiguation */
+  ballCandidates: BallStreakDetection[];
   blurStreakPx: number;
   globalLumaMean: number;
   flickerCompensated: boolean;
@@ -21,32 +24,59 @@ export interface VisionFrameResult {
   candidateCount: number;
 }
 
+export interface RoiRect {
+  sx: number;
+  sy: number;
+  sw: number;
+  sh: number;
+}
+
+const MAX_BALL_CANDIDATES = 4;
+
 /**
- * Upgraded optical computer vision pipeline for perpendicular baseball tee capture.
+ * Upgraded optical computer vision pipeline for perpendicular baseball/softball tee capture.
  *
- * Key upgrades for real mobile camera physics:
- *  1. Pure RGBA buffer analysis (`analyzeRgbaBuffer`) — runs identically in a Web Worker
- *     (OffscreenCanvas), main-thread Canvas, or headless Node/Bun unit tests.
- *  2. Indoor LED flicker suppression via ambient reference-strip luma normalization.
- *  3. Adaptive background EMA model so static bright lights/poles never mimic a ball.
- *  4. Full-resolution 4-connected-component streak & blob segmentation inside the forward
- *     launch cone (handles elongated motion-blurred streaks at 30–60 fps and crisp balls at 120–240 fps).
- *  5. True inter-frame `dtSec` from media/frame timestamps instead of hardcoded `config.fps`.
- *  6. Leading-edge barrel isolation in the batter box so body/torso sway doesn't dilute bat speed.
+ * Preserves pure RGBA `analyzeRgbaBuffer`, worker compatibility, duplicate-frame timestamp guard,
+ * adaptive EMA background model, and 4-connected BFS + PCA covariance streak extraction, with:
+ *  1. Zero-GC pre-allocated scratch buffers (reallocated only when width/height changes).
+ *  2. Top 10% strip + far non-batter upper-corner LED flicker reference with gain applied to RGB gating.
+ *  3. Ball diameter & color mode (`white` / `yellow` / `auto`) sourced from `CalibrationConfig`.
+ *  4. Net boundary cutoff, hard misaligned-streak rejection (>22 deg), oversized-blob penalty, and top-4 candidates.
+ *  5. Aspect-ratio-preserving reference scaling + extended pre-impact barrel window & upper-zone weighting.
+ *  6. Optional native-resolution ROI refinement for 720p+ video sources.
  */
 export class TeeVisionTracker {
-  private readonly procW: number;
-  private readonly procH: number;
-  private prevLuma: Float32Array | null = null;
-  private bgLuma: Float32Array | null = null;
+  private procW: number;
+  private procH: number;
   private emaGlobalLuma: number | null = null;
   private prevTimestampMs: number | null = null;
   private prevBarrelTip: Point2D | null = null;
   private prevBallPos: Point2D | null = null;
 
-  // Reusable scratch buffers for zero-GC connected-components pass
+  // Reusable zero-GC scratch buffers (reallocated only on dimension change)
+  private scratchWidth = 0;
+  private scratchHeight = 0;
+  private scratchAllocationCount = 0;
+  private rawLuma = new Float32Array(0);
+  private normLuma = new Float32Array(0);
+  private prevLuma = new Float32Array(0);
+  private bgLuma = new Float32Array(0);
+  private mask = new Uint8Array(0);
+  private weights = new Float32Array(0);
+  private visited = new Uint8Array(0);
+  private queue = new Int32Array(0);
+  private motionXs = new Int32Array(0);
+  private motionYs = new Int32Array(0);
+  private motionWs = new Float32Array(0);
+  private prevLumaValid = false;
+  private bgLumaValid = false;
+
+  // Reusable offscreen canvases for DOM capture / optional high-res ROI
   private offscreen: HTMLCanvasElement | null = null;
   private offCtx: CanvasRenderingContext2D | null = null;
+  private roiCanvas: HTMLCanvasElement | null = null;
+  private roiCtx: CanvasRenderingContext2D | null = null;
+  private roiTracker: TeeVisionTracker | null = null;
   private captureCanvas: HTMLCanvasElement | null = null;
   private captureCtx: CanvasRenderingContext2D | null = null;
 
@@ -59,13 +89,53 @@ export class TeeVisionTracker {
     return { width: this.procW, height: this.procH };
   }
 
+  public setProcessingSize(procW: number, procH: number): void {
+    const nextW = Math.max(64, Math.round(procW));
+    const nextH = Math.max(64, Math.round(procH));
+    if (this.procW === nextW && this.procH === nextH) return;
+    this.procW = nextW;
+    this.procH = nextH;
+    if (this.offscreen) {
+      this.offscreen.width = nextW;
+      this.offscreen.height = nextH;
+    }
+    this.reset();
+  }
+
+  /** Number of times internal typed-array scratch buffers were allocated (for zero-GC tests). */
+  public getScratchAllocationCount(): number {
+    return this.scratchAllocationCount;
+  }
+
   public reset(): void {
-    this.prevLuma = null;
-    this.bgLuma = null;
+    this.prevLumaValid = false;
+    this.bgLumaValid = false;
     this.emaGlobalLuma = null;
     this.prevTimestampMs = null;
     this.prevBarrelTip = null;
     this.prevBallPos = null;
+    this.roiTracker?.reset();
+  }
+
+  private ensureScratchBuffers(width: number, height: number): void {
+    if (this.scratchWidth === width && this.scratchHeight === height) return;
+    const pixelCount = width * height;
+    this.scratchWidth = width;
+    this.scratchHeight = height;
+    this.scratchAllocationCount++;
+    this.rawLuma = new Float32Array(pixelCount);
+    this.normLuma = new Float32Array(pixelCount);
+    this.prevLuma = new Float32Array(pixelCount);
+    this.bgLuma = new Float32Array(pixelCount);
+    this.mask = new Uint8Array(pixelCount);
+    this.weights = new Float32Array(pixelCount);
+    this.visited = new Uint8Array(pixelCount);
+    this.queue = new Int32Array(pixelCount);
+    this.motionXs = new Int32Array(pixelCount);
+    this.motionYs = new Int32Array(pixelCount);
+    this.motionWs = new Float32Array(pixelCount);
+    this.prevLumaValid = false;
+    this.bgLumaValid = false;
   }
 
   private ensureOffscreen(): CanvasRenderingContext2D | null {
@@ -75,12 +145,71 @@ export class TeeVisionTracker {
       this.offscreen.width = this.procW;
       this.offscreen.height = this.procH;
       this.offCtx = this.offscreen.getContext('2d', { willReadFrequently: true });
+    } else if (this.offscreen.width !== this.procW || this.offscreen.height !== this.procH) {
+      this.offscreen.width = this.procW;
+      this.offscreen.height = this.procH;
     }
     return this.offCtx;
   }
 
+  private ensureRoiCanvas(width: number, height: number): CanvasRenderingContext2D | null {
+    if (typeof document === 'undefined') return null;
+    if (!this.roiCanvas) {
+      this.roiCanvas = document.createElement('canvas');
+      this.roiCanvas.width = width;
+      this.roiCanvas.height = height;
+      this.roiCtx = this.roiCanvas.getContext('2d', { willReadFrequently: true });
+    } else if (this.roiCanvas.width !== width || this.roiCanvas.height !== height) {
+      this.roiCanvas.width = width;
+      this.roiCanvas.height = height;
+    }
+    return this.roiCtx;
+  }
+
+  /**
+   * Computes a bounded native-resolution crop covering the tee and forward launch cone
+   * for 720p+ video sources (`sw <= 640`, `sh <= 360`). Returns null for sub-720p inputs.
+   */
+  public computeHighResRoiRect(
+    srcW: number,
+    srcH: number,
+    config: CalibrationConfig,
+  ): RoiRect | null {
+    if (srcW < 1280 || srcH < 720) return null;
+
+    const isLaunchRight = config.launchDirection === 'right';
+    const teeX = Math.max(0, Math.min(srcW - 1, config.teePoint.x * srcW));
+    const teeY = Math.max(0, Math.min(srcH - 1, config.teePoint.y * srcH));
+
+    const netX =
+      config.netBoundaryX !== undefined && Number.isFinite(config.netBoundaryX)
+        ? Math.max(0, Math.min(srcW, config.netBoundaryX * srcW))
+        : null;
+
+    const rawStartX = isLaunchRight
+      ? teeX - srcW * 0.08
+      : Math.max(netX ?? 0, teeX - srcW * 0.46);
+    const rawEndX = isLaunchRight
+      ? Math.min(netX ?? srcW, teeX + srcW * 0.46)
+      : teeX + srcW * 0.08;
+    const rawStartY = teeY - srcH * 0.42;
+    const rawEndY = teeY + srcH * 0.24;
+
+    const targetW = Math.max(64, Math.min(640, Math.round(rawEndX - rawStartX)));
+    const targetH = Math.max(64, Math.min(360, Math.round(rawEndY - rawStartY)));
+
+    let sx = Math.round(isLaunchRight ? rawStartX : rawEndX - targetW);
+    let sy = Math.round((rawStartY + rawEndY - targetH) * 0.5);
+    sx = Math.max(0, Math.min(srcW - targetW, sx));
+    sy = Math.max(0, Math.min(srcH - targetH, sy));
+
+    return { sx, sy, sw: targetW, sh: targetH };
+  }
+
   /**
    * Analyzes one HTMLVideoElement, HTMLCanvasElement, or ImageBitmap frame.
+   * When `config.enableHighResRoi` is enabled and the source is 720p+, refines ball candidates
+   * using a native-resolution tee + launch-cone crop without slowing down standard preview.
    */
   public analyzeSource(
     source: HTMLVideoElement | HTMLCanvasElement | ImageBitmap,
@@ -94,7 +223,117 @@ export class TeeVisionTracker {
 
     ctx.drawImage(source, 0, 0, this.procW, this.procH);
     const img = ctx.getImageData(0, 0, this.procW, this.procH);
-    return this.analyzeRgbaBuffer(img.data, this.procW, this.procH, config, timestampMs);
+    const baseResult = this.analyzeRgbaBuffer(img.data, this.procW, this.procH, config, timestampMs);
+
+    if (!config.enableHighResRoi) {
+      return baseResult;
+    }
+
+    const srcDims = getSourceDimensions(source);
+    const roi = this.computeHighResRoiRect(srcDims.width, srcDims.height, config);
+    if (!roi) {
+      return baseResult;
+    }
+
+    const roiCtx = this.ensureRoiCanvas(roi.sw, roi.sh);
+    if (!roiCtx) {
+      return baseResult;
+    }
+
+    roiCtx.drawImage(source, roi.sx, roi.sy, roi.sw, roi.sh, 0, 0, roi.sw, roi.sh);
+    const roiImg = roiCtx.getImageData(0, 0, roi.sw, roi.sh);
+
+    if (!this.roiTracker) {
+      this.roiTracker = new TeeVisionTracker(roi.sw, roi.sh);
+    } else {
+      this.roiTracker.setProcessingSize(roi.sw, roi.sh);
+    }
+
+    const refW = config.referenceWidthPx && config.referenceWidthPx > 0 ? config.referenceWidthPx : 640;
+    const refH =
+      config.referenceHeightPx && config.referenceHeightPx > 0
+        ? config.referenceHeightPx
+        : refW * (srcDims.height / srcDims.width);
+    const roiTeeX = Math.max(0, Math.min(1, (config.teePoint.x * srcDims.width - roi.sx) / roi.sw));
+    const roiTeeY = Math.max(0, Math.min(1, (config.teePoint.y * srcDims.height - roi.sy) / roi.sh));
+    const roiNetX =
+      config.netBoundaryX !== undefined && Number.isFinite(config.netBoundaryX)
+        ? Math.max(0, Math.min(1, (config.netBoundaryX * srcDims.width - roi.sx) / roi.sw))
+        : undefined;
+    const roiPpm = config.pixelsPerMeter * (srcDims.width / refW);
+
+    const roiConfig: CalibrationConfig = {
+      ...config,
+      teePoint: { x: roiTeeX, y: roiTeeY },
+      netBoundaryX: roiNetX,
+      pixelsPerMeter: roiPpm,
+      referenceWidthPx: roi.sw,
+      referenceHeightPx: roi.sh,
+      enableHighResRoi: false,
+    };
+
+    const roiResult = this.roiTracker.analyzeRgbaBuffer(
+      roiImg.data,
+      roi.sw,
+      roi.sh,
+      roiConfig,
+      timestampMs,
+    );
+
+    if (roiResult.ballCandidates.length === 0) {
+      return baseResult;
+    }
+
+    const lenScaleToRef = refW / srcDims.width;
+    const mappedCandidates: BallStreakDetection[] = roiResult.ballCandidates.map((cand) => {
+      const mapX = (nx: number) => Math.max(0, Math.min(1, (roi.sx + nx * roi.sw) / srcDims.width));
+      const mapY = (ny: number) => Math.max(0, Math.min(1, (roi.sy + ny * roi.sh) / srcDims.height));
+      return {
+        ...cand,
+        x1: mapX(cand.x1),
+        y1: mapY(cand.y1),
+        x2: mapX(cand.x2),
+        y2: mapY(cand.y2),
+        cx: mapX(cand.cx),
+        cy: mapY(cand.cy),
+        lengthPx: Math.round(cand.lengthPx * lenScaleToRef * 10) / 10,
+        minorPx: cand.minorPx !== undefined ? Math.round(cand.minorPx * lenScaleToRef * 10) / 10 : undefined,
+      };
+    });
+
+    const bestRoi = mappedCandidates[0];
+    const bestBase = baseResult.ballStreak;
+    const useRoi = !bestBase || bestRoi.confidence >= bestBase.confidence * 0.92;
+    if (!useRoi) {
+      return baseResult;
+    }
+
+    const isLaunchRight = config.launchDirection === 'right';
+    const refPos = baseResult.detectedTeeBallPos ?? config.teePoint;
+    const rawDxPx = (bestRoi.cx - refPos.x) * refW;
+    const directedDxPx = isLaunchRight ? rawDxPx : -rawDxPx;
+    const dyPx = (refPos.y - bestRoi.cy) * refH;
+    let ballExitSpeedMph = baseResult.observation.ballExitSpeedMph;
+    let forwardBallTrajectory = baseResult.observation.forwardBallTrajectory;
+    if (directedDxPx > 10 && baseResult.dtSec > 0) {
+      forwardBallTrajectory = true;
+      const distM = Math.hypot(directedDxPx, dyPx) / Math.max(40, config.pixelsPerMeter);
+      ballExitSpeedMph = Math.min(125, (distM / baseResult.dtSec) * MPS_TO_MPH);
+    }
+
+    return {
+      ...baseResult,
+      detectedBallPos: { x: bestRoi.cx, y: bestRoi.cy },
+      ballStreak: bestRoi,
+      ballCandidates: mappedCandidates,
+      candidateCount: Math.max(baseResult.candidateCount, roiResult.candidateCount),
+      observation: {
+        ...baseResult.observation,
+        ballExitSpeedMph,
+        forwardBallTrajectory,
+        ballStreakConfidence: bestRoi.confidence,
+      },
+    };
   }
 
   /**
@@ -113,6 +352,22 @@ export class TeeVisionTracker {
       return this.emptyResult(timestampMs);
     }
 
+    const refW =
+      config.referenceWidthPx && config.referenceWidthPx > 0 ? config.referenceWidthPx : 640;
+    const refH =
+      config.referenceHeightPx && config.referenceHeightPx > 0
+        ? config.referenceHeightPx
+        : refW * (height / width);
+    const scaleToProc = width / refW;
+    const scaleFromProcToRef = refW / width;
+
+    const ballDiameterM =
+      config.ballDiameterM && config.ballDiameterM > 0.03
+        ? config.ballDiameterM
+        : REGULATION_BASEBALL_DIAMETER_M;
+    const ballColorMode: BallColorMode = config.ballColorMode ?? 'auto';
+    const isLaunchRight = config.launchDirection === 'right';
+
     // Compute real elapsed dtSec from media timestamps (guard against duplicate frames)
     const nominalDtSec = 1 / Math.max(15, config.fps);
     let dtSec = nominalDtSec;
@@ -123,10 +378,11 @@ export class TeeVisionTracker {
         return {
           observation: {
             timestampMs,
-            teeBallPresent: this.prevBallPos !== null &&
+            teeBallPresent:
+              this.prevBallPos !== null &&
               Math.hypot(
-                (this.prevBallPos.x - config.teePoint.x) * 640,
-                (this.prevBallPos.y - config.teePoint.y) * 360,
+                (this.prevBallPos.x - config.teePoint.x) * refW,
+                (this.prevBallPos.y - config.teePoint.y) * refH,
               ) < 20,
             teeMotionEnergy: 0,
             batterBoxMotionEnergy: 0,
@@ -139,6 +395,7 @@ export class TeeVisionTracker {
           detectedBallPos: this.prevBallPos,
           detectedTeeBallPos: null,
           ballStreak: null,
+          ballCandidates: [],
           blurStreakPx: 0,
           globalLumaMean: this.emaGlobalLuma ?? 0,
           flickerCompensated: false,
@@ -149,12 +406,18 @@ export class TeeVisionTracker {
       dtSec = Math.min(0.2, Math.max(0.002, rawDt));
     }
 
-    const rawLuma = new Float32Array(pixelCount);
+    this.ensureScratchBuffers(width, height);
+    const rawLuma = this.rawLuma;
+    const normLuma = this.normLuma;
+    const prevLuma = this.prevLuma;
+    const bgLuma = this.bgLuma;
+
     for (let i = 0, p = 0; i < pixelCount; i++, p += 4) {
       rawLuma[i] = (data[p] * 77 + data[p + 1] * 150 + data[p + 2] * 29) / 256;
     }
 
-    // 1. Indoor LED flicker suppression: measure ambient luma along outer border strips
+    // 1. Indoor LED flicker suppression: top 10% strip + far non-batter upper corner ONLY
+    //    (bottom 10% strip removed so batter foot-stride never perturbs flickerGain)
     let ambientSum = 0;
     let ambientCount = 0;
     const stripH = Math.max(6, Math.floor(height * 0.1));
@@ -165,9 +428,12 @@ export class TeeVisionTracker {
         ambientCount++;
       }
     }
-    for (let y = height - stripH; y < height; y += 2) {
+    const cornerYEnd = Math.min(height, Math.max(stripH + 6, Math.floor(height * 0.25)));
+    const cornerXStart = isLaunchRight ? Math.floor(width * 0.8) : 0;
+    const cornerXEnd = isLaunchRight ? width : Math.ceil(width * 0.2);
+    for (let y = stripH; y < cornerYEnd; y += 2) {
       const rowOffset = y * width;
-      for (let x = 0; x < width; x += 4) {
+      for (let x = cornerXStart; x < cornerXEnd; x += 4) {
         ambientSum += rawLuma[rowOffset + x];
         ambientCount++;
       }
@@ -188,7 +454,6 @@ export class TeeVisionTracker {
       this.emaGlobalLuma = this.emaGlobalLuma * 0.94 + globalLumaMean * 0.06;
     }
 
-    const normLuma = new Float32Array(pixelCount);
     if (flickerCompensated) {
       for (let i = 0; i < pixelCount; i++) {
         const v = rawLuma[i] * flickerGain;
@@ -198,18 +463,21 @@ export class TeeVisionTracker {
       normLuma.set(rawLuma);
     }
 
-    const scaleToProc = width / 640;
-    const scaleFromProcTo640 = 640 / width;
+    const maxExpectedDiamPx = Math.max(48, Math.round(Math.min(width, height) * 0.16));
     const expectedBallDiamProcPx = Math.max(
       5,
-      Math.min(34, REGULATION_BASEBALL_DIAMETER_M * config.pixelsPerMeter * scaleToProc),
+      Math.min(maxExpectedDiamPx, ballDiameterM * config.pixelsPerMeter * scaleToProc),
     );
+    const expectedBallAreaPx = Math.max(12, Math.PI * Math.pow(expectedBallDiamProcPx * 0.5, 2));
 
     const teeCx = Math.round(config.teePoint.x * width);
     const teeCy = Math.round(config.teePoint.y * height);
-    const teeRadius = Math.round(Math.max(12, Math.min(30, expectedBallDiamProcPx * 1.45)));
+    const maxTeeRadius = Math.max(48, Math.round(Math.min(width, height) * 0.22));
+    const teeRadius = Math.round(
+      Math.max(12, Math.min(maxTeeRadius, expectedBallDiamProcPx * 1.45)),
+    );
 
-    // 2. Full-resolution Tee ROI check for stationary white OR yellow dimpled baseball
+    // 2. Full-resolution Tee ROI check for stationary white baseball OR optic-yellow ball/softball
     let teeBallPixCount = 0;
     let teeBallXSum = 0;
     let teeBallYSum = 0;
@@ -220,8 +488,8 @@ export class TeeVisionTracker {
     const teeY1 = Math.min(height - 1, teeCy + teeRadius);
     const teeX0 = Math.max(0, teeCx - teeRadius);
     const teeX1 = Math.min(width - 1, teeCx + teeRadius);
-    const prevLumaValid = this.prevLuma !== null && this.prevLuma.length === pixelCount;
-    const bgLumaValid = this.bgLuma !== null && this.bgLuma.length === pixelCount;
+    const prevLumaValid = this.prevLumaValid;
+    const bgLumaValid = this.bgLumaValid;
 
     for (let y = teeY0; y <= teeY1; y++) {
       const row = y * width;
@@ -229,23 +497,30 @@ export class TeeVisionTracker {
         const idx = row + x;
         const p = idx * 4;
         const lum = normLuma[idx];
-        if (isBaseballColoredPixel(data[p], data[p + 1], data[p + 2], lum, 168)) {
+        if (
+          isBaseballColoredPixel(
+            data[p],
+            data[p + 1],
+            data[p + 2],
+            lum,
+            168,
+            flickerGain,
+            ballColorMode,
+          )
+        ) {
           teeBallPixCount++;
           teeBallXSum += x;
           teeBallYSum += y;
         }
         if (prevLumaValid) {
-          teeDiffSum += Math.abs(lum - this.prevLuma![idx]);
+          teeDiffSum += Math.abs(lum - prevLuma[idx]);
         }
         teePixels++;
       }
     }
 
-    // Expected ball area in proc pixels ~ pi * (d/2)^2; accept >= 22% of expected disc area (min 14px)
-    const minTeeBallPixels = Math.max(
-      14,
-      Math.round(Math.PI * Math.pow(expectedBallDiamProcPx * 0.5, 2) * 0.24),
-    );
+    // Expected ball area in proc pixels ~ pi * (d/2)^2; accept >= 24% of expected disc area (min 14px)
+    const minTeeBallPixels = Math.max(14, Math.round(expectedBallAreaPx * 0.24));
     const teeBallPresent = teeBallPixCount >= minTeeBallPixels;
     const detectedTeeBallPos: Point2D | null =
       teeBallPresent && teeBallPixCount > 0
@@ -257,34 +532,43 @@ export class TeeVisionTracker {
     const teeMotionEnergy = teePixels > 0 ? Math.min(1, teeDiffSum / (teePixels * 40)) : 0;
 
     // 3. Batter-box motion & leading-edge barrel isolation
-    const isLaunchRight = config.launchDirection === 'right';
+    // Extend barrel search slightly past teePoint.x (+0.03 * width) during swing-trigger window
+    const inSwingTriggerWindow =
+      teeBallPresent || teeMotionEnergy > 0.08 || this.prevBarrelTip !== null;
+    const pastTeeOffset = inSwingTriggerWindow ? 0.03 : -0.02;
     const boxXStart = isLaunchRight
       ? Math.max(0, Math.round((config.teePoint.x - 0.36) * width))
-      : Math.min(width - 1, Math.round((config.teePoint.x + 0.03) * width));
+      : Math.max(0, Math.round((config.teePoint.x - pastTeeOffset) * width));
     const boxXEnd = isLaunchRight
-      ? Math.min(width - 1, Math.round((config.teePoint.x - 0.02) * width))
+      ? Math.min(width - 1, Math.round((config.teePoint.x + pastTeeOffset) * width))
       : Math.min(width - 1, Math.round((config.teePoint.x + 0.36) * width));
     const boxYStart = Math.max(0, Math.round((config.teePoint.y - 0.3) * height));
-    const boxYEnd = Math.min(height - 1, Math.round((config.teePoint.y + 0.28) * height));
+    const boxYEnd = Math.min(height - 1, Math.round((config.teePoint.y + 0.22) * height));
 
     let boxDiffSum = 0;
     let boxPixels = 0;
-    const motionXs: number[] = [];
-    const motionYs: number[] = [];
-    const motionWs: number[] = [];
+    let motionCount = 0;
+    const motionXs = this.motionXs;
+    const motionYs = this.motionYs;
+    const motionWs = this.motionWs;
 
     if (prevLumaValid) {
       for (let y = boxYStart; y <= boxYEnd; y += 2) {
+        const dyNorm = (y - teeCy) / height;
+        // Reject low leg/stride motion near the floor
+        if (dyNorm > 0.18) continue;
+        const vertProx = Math.exp(-0.5 * Math.pow(dyNorm / 0.14, 2));
         const row = y * width;
         for (let x = boxXStart; x <= boxXEnd; x += 2) {
           const idx = row + x;
-          const diff = Math.abs(normLuma[idx] - this.prevLuma![idx]);
+          const diff = Math.abs(normLuma[idx] - prevLuma[idx]);
           boxDiffSum += diff;
           boxPixels++;
-          if (diff > 26) {
-            motionXs.push(x);
-            motionYs.push(y);
-            motionWs.push(diff);
+          if (diff > 26 && motionCount < motionXs.length) {
+            motionXs[motionCount] = x;
+            motionYs[motionCount] = y;
+            motionWs[motionCount] = diff * vertProx;
+            motionCount++;
           }
         }
       }
@@ -295,13 +579,14 @@ export class TeeVisionTracker {
     let barrelSpeedMph = 0;
     let blurStreakPx = 0;
 
-    if (motionXs.length >= 10) {
-      // Isolate leading edge closest to tee (top 25% of horizontal progress toward tee)
+    if (motionCount >= 10) {
+      // Isolate leading edge closest to tee (top 28% of horizontal progress toward tee)
       let minX = width;
       let maxX = 0;
-      for (let i = 0; i < motionXs.length; i++) {
-        if (motionXs[i] < minX) minX = motionXs[i];
-        if (motionXs[i] > maxX) maxX = motionXs[i];
+      for (let i = 0; i < motionCount; i++) {
+        const mx = motionXs[i];
+        if (mx < minX) minX = mx;
+        if (mx > maxX) maxX = mx;
       }
       const spanX = Math.max(1, maxX - minX);
       const leadCutoff = isLaunchRight ? maxX - spanX * 0.28 : minX + spanX * 0.28;
@@ -311,7 +596,7 @@ export class TeeVisionTracker {
       let leadWeight = 0;
       let leadMinX = width;
       let leadMaxX = 0;
-      for (let i = 0; i < motionXs.length; i++) {
+      for (let i = 0; i < motionCount; i++) {
         const mx = motionXs[i];
         if (isLaunchRight ? mx >= leadCutoff : mx <= leadCutoff) {
           const w = motionWs[i];
@@ -323,16 +608,16 @@ export class TeeVisionTracker {
         }
       }
 
-      if (leadWeight > 450) {
+      if (leadWeight > 360) {
         detectedBarrelTip = {
           x: leadXSum / leadWeight / width,
           y: leadYSum / leadWeight / height,
         };
-        blurStreakPx = Math.max(0, (leadMaxX - leadMinX) * scaleFromProcTo640);
+        blurStreakPx = Math.max(0, (leadMaxX - leadMinX) * scaleFromProcToRef);
 
         if (this.prevBarrelTip) {
-          const dxPx = (detectedBarrelTip.x - this.prevBarrelTip.x) * 640;
-          const dyPx = (detectedBarrelTip.y - this.prevBarrelTip.y) * 360;
+          const dxPx = (detectedBarrelTip.x - this.prevBarrelTip.x) * refW;
+          const dyPx = (detectedBarrelTip.y - this.prevBarrelTip.y) * refH;
           const distM = Math.hypot(dxPx, dyPx) / Math.max(40, config.pixelsPerMeter);
           barrelSpeedMph = Math.min(118, (distM / dtSec) * MPS_TO_MPH);
         }
@@ -340,23 +625,39 @@ export class TeeVisionTracker {
     }
 
     // 4. Forward launch-cone connected-component streak & ball detector (full 1x1 resolution)
-    const coneXStart = isLaunchRight
+    let coneXStart = isLaunchRight
       ? Math.min(width - 1, teeCx + Math.max(6, Math.round(teeRadius * 0.55)))
       : Math.max(0, teeCx - Math.round(0.46 * width));
-    const coneXEnd = isLaunchRight
+    let coneXEnd = isLaunchRight
       ? Math.min(width - 1, teeCx + Math.round(0.46 * width))
       : Math.max(0, teeCx - Math.max(6, Math.round(teeRadius * 0.55)));
+
+    // Apply optional netBoundaryX cutoff to exclude hitting-net ripple and rebounds
+    if (config.netBoundaryX !== undefined && Number.isFinite(config.netBoundaryX)) {
+      const netX = Math.max(0, Math.min(width - 1, Math.round(config.netBoundaryX * width)));
+      if (isLaunchRight) {
+        coneXEnd = Math.min(coneXEnd, netX);
+      } else {
+        coneXStart = Math.max(coneXStart, netX);
+      }
+    }
+
     const coneYStart = Math.max(0, teeCy - Math.round(0.45 * height));
     const coneYEnd = Math.min(height - 1, teeCy + Math.round(0.3 * height));
     const coneW = Math.max(0, coneXEnd - coneXStart + 1);
     const coneH = Math.max(0, coneYEnd - coneYStart + 1);
+    const coneSize = coneW * coneH;
 
-    let ballStreak: BallStreakDetection | null = null;
+    const candidates: BallStreakDetection[] = [];
     let candidateCount = 0;
 
     if ((!teeBallPresent || teeMotionEnergy > 0.18) && prevLumaValid && coneW > 4 && coneH > 4) {
-      const mask = new Uint8Array(coneW * coneH);
-      const weights = new Float32Array(coneW * coneH);
+      const mask = this.mask;
+      const weights = this.weights;
+      const visited = this.visited;
+      const queue = this.queue;
+      mask.fill(0, 0, coneSize);
+      visited.fill(0, 0, coneSize);
 
       for (let cy = 0; cy < coneH; cy++) {
         const y = coneYStart + cy;
@@ -366,12 +667,22 @@ export class TeeVisionTracker {
           const x = coneXStart + cx;
           const idx = row + x;
           const lum = normLuma[idx];
-          const prevDiff = lum - this.prevLuma![idx];
-          const bgDiff = bgLumaValid ? lum - this.bgLuma![idx] : prevDiff;
+          const prevDiff = lum - prevLuma[idx];
+          const bgDiff = bgLumaValid ? lum - bgLuma[idx] : prevDiff;
           // Accept newly-appeared bright foreground pixel (temporal OR background residual)
           if (prevDiff > 20 || (bgDiff > 24 && prevDiff > 10)) {
             const p = idx * 4;
-            if (isBaseballColoredPixel(data[p], data[p + 1], data[p + 2], lum, 142)) {
+            if (
+              isBaseballColoredPixel(
+                data[p],
+                data[p + 1],
+                data[p + 2],
+                lum,
+                142,
+                flickerGain,
+                ballColorMode,
+              )
+            ) {
               mask[mRow + cx] = 1;
               weights[mRow + cx] = Math.max(prevDiff, bgDiff);
             }
@@ -379,12 +690,10 @@ export class TeeVisionTracker {
         }
       }
 
-      // 4-connected component BFS extraction & principal-axis streak fitting
-      const visited = new Uint8Array(coneW * coneH);
-      const queue = new Int32Array(coneW * coneH);
-      let bestScore = 0;
+      const maxBlobPixels = Math.max(2200, Math.round(expectedBallAreaPx * 24));
 
-      for (let start = 0; start < mask.length; start++) {
+      // 4-connected component BFS extraction & principal-axis streak fitting
+      for (let start = 0; start < coneSize; start++) {
         if (mask[start] === 0 || visited[start] === 1) continue;
 
         let head = 0;
@@ -455,8 +764,8 @@ export class TeeVisionTracker {
           }
         }
 
-        // Reject tiny speckle (<6 px) or huge torso/arm-sized blobs (>2200 px)
-        if (count < 6 || count > 2200 || wSum < 150) continue;
+        // Reject tiny speckle (<6 px) or huge torso/arm-sized blobs
+        if (count < 6 || count > maxBlobPixels || wSum < 150) continue;
         candidateCount++;
 
         const cx = xSum / wSum;
@@ -474,7 +783,9 @@ export class TeeVisionTracker {
         const covYY = Math.max(0, yySum / wSum - cy * cy);
         const covXY = xySum / wSum - cx * cy;
         const trace = covXX + covYY;
-        const detTerm = Math.sqrt(Math.max(0, (covXX - covYY) * (covXX - covYY) + 4 * covXY * covXY));
+        const detTerm = Math.sqrt(
+          Math.max(0, (covXX - covYY) * (covXX - covYY) + 4 * covXY * covXY),
+        );
         const lambda1 = Math.max(0.25, 0.5 * (trace + detTerm));
         const lambda2 = Math.max(0.25, 0.5 * (trace - detTerm));
 
@@ -484,8 +795,8 @@ export class TeeVisionTracker {
         const majorProcPx = Math.min(bboxDiag, Math.sqrt(12 * lambda1));
         const minorProcPx = Math.sqrt(12 * lambda2);
 
-        // Reject overly fat non-ball blobs (minor width > 2.6x baseball diameter)
-        if (minorProcPx > expectedBallDiamProcPx * 2.8) continue;
+        // Hard-reject overly fat non-ball blobs (minor width > 2.4x expected ball diameter)
+        if (minorProcPx > expectedBallDiamProcPx * 2.4) continue;
 
         // Principal eigenvector pointing along launch direction
         let evx = covXY !== 0 || covXX >= covYY ? lambda1 - covYY : 0;
@@ -501,22 +812,20 @@ export class TeeVisionTracker {
         const streakAngleDeg =
           (Math.atan2(-evy, isLaunchRight ? evx : -evx) * 180) / Math.PI;
 
-        // Alignment between streak axis and radial vector from tee (strong discriminator!)
+        // Hard-reject elongated blobs misaligned with radial launch vector (>22 deg)
         let alignmentBonus = 1.0;
         if (aspectRatio >= 1.65) {
           const angleDelta = Math.abs(streakAngleDeg - radialAngleDeg);
-          if (angleDelta > 32) {
-            alignmentBonus = 0.25; // Elongated perpendicular to launch -> likely bat/arm
-          } else {
-            alignmentBonus = 1.35 - (angleDelta / 32) * 0.4;
+          if (angleDelta > 22) {
+            continue;
           }
+          alignmentBonus = 1.35 - (angleDelta / 22) * 0.35;
         }
 
         // Temporal continuity bonus if tracking consecutive post-contact frames
         let continuityBonus = 1.0;
         if (this.prevBallPos) {
           const prevX = this.prevBallPos.x * width;
-          const prevY = this.prevBallPos.y * height;
           const stepDx = isLaunchRight ? cx - prevX : prevX - cx;
           if (stepDx > 2) {
             continuityBonus = 1.25;
@@ -525,36 +834,59 @@ export class TeeVisionTracker {
           }
         }
 
-        const meanIntensity = wSum / count;
-        const score = meanIntensity * Math.sqrt(count) * alignmentBonus * continuityBonus;
-
-        if (score > bestScore) {
-          bestScore = score;
-          const halfLen = majorProcPx * 0.5;
-          const x1 = Math.max(0, Math.min(1, (cx - evx * halfLen) / width));
-          const y1 = Math.max(0, Math.min(1, (cy - evy * halfLen) / height));
-          const x2 = Math.max(0, Math.min(1, (cx + evx * halfLen) / width));
-          const y2 = Math.max(0, Math.min(1, (cy + evy * halfLen) / height));
-          const confidence = Math.max(
-            0.1,
-            Math.min(0.99, (score / 1100) * (aspectRatio >= 1.65 ? 1.1 : 1.0)),
-          );
-          ballStreak = {
-            x1,
-            y1,
-            x2,
-            y2,
-            cx: cx / width,
-            cy: cy / height,
-            lengthPx: Math.round(majorProcPx * scaleFromProcTo640 * 10) / 10,
-            angleDeg: Math.round((aspectRatio >= 1.65 ? streakAngleDeg : radialAngleDeg) * 10) / 10,
-            aspectRatio: Math.round(aspectRatio * 100) / 100,
-            pixelCount: count,
-            confidence: Math.round(confidence * 100) / 100,
-          };
+        // Cap effective pixel count & penalize oversized barrels/sleeves so they can't outscore the ball
+        const effectiveCount = Math.min(count, expectedBallAreaPx * 2.2);
+        let sizeFactor = 1.0;
+        if (minorProcPx > expectedBallDiamProcPx * 1.9) {
+          sizeFactor *= 0.2 * ((expectedBallDiamProcPx * 1.9) / minorProcPx);
+        } else if (
+          minorProcPx >= expectedBallDiamProcPx * 0.65 &&
+          minorProcPx <= expectedBallDiamProcPx * 1.35
+        ) {
+          sizeFactor *= 1.15;
         }
+        if (count > expectedBallAreaPx * 8) {
+          sizeFactor *= Math.max(0.08, 0.25 * ((expectedBallAreaPx * 8) / count));
+        }
+
+        const meanIntensity = wSum / count;
+        const score =
+          meanIntensity *
+          Math.sqrt(effectiveCount) *
+          alignmentBonus *
+          continuityBonus *
+          sizeFactor;
+
+        const halfLen = majorProcPx * 0.5;
+        const x1 = Math.max(0, Math.min(1, (cx - evx * halfLen) / width));
+        const y1 = Math.max(0, Math.min(1, (cy - evy * halfLen) / height));
+        const x2 = Math.max(0, Math.min(1, (cx + evx * halfLen) / width));
+        const y2 = Math.max(0, Math.min(1, (cy + evy * halfLen) / height));
+        const confidence = Math.max(
+          0.1,
+          Math.min(0.99, (score / 1100) * (aspectRatio >= 1.65 ? 1.1 : 1.0)),
+        );
+        candidates.push({
+          x1,
+          y1,
+          x2,
+          y2,
+          cx: cx / width,
+          cy: cy / height,
+          lengthPx: Math.round(majorProcPx * scaleFromProcToRef * 10) / 10,
+          angleDeg: Math.round((aspectRatio >= 1.65 ? streakAngleDeg : radialAngleDeg) * 10) / 10,
+          aspectRatio: Math.round(aspectRatio * 100) / 100,
+          pixelCount: count,
+          confidence: Math.round(confidence * 100) / 100,
+          score: Math.round(score * 10) / 10,
+          minorPx: Math.round(minorProcPx * scaleFromProcToRef * 10) / 10,
+        });
       }
     }
+
+    candidates.sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+    const ballCandidates = candidates.slice(0, MAX_BALL_CANDIDATES);
+    const ballStreak = ballCandidates[0] ?? null;
 
     let detectedBallPos: Point2D | null = teeBallPresent
       ? detectedTeeBallPos ?? { ...config.teePoint }
@@ -565,9 +897,9 @@ export class TeeVisionTracker {
     if (ballStreak) {
       detectedBallPos = { x: ballStreak.cx, y: ballStreak.cy };
       const refPos = this.prevBallPos ?? config.teePoint;
-      const rawDxPx = (ballStreak.cx - refPos.x) * 640;
+      const rawDxPx = (ballStreak.cx - refPos.x) * refW;
       const directedDxPx = isLaunchRight ? rawDxPx : -rawDxPx;
-      const dyPx = (refPos.y - ballStreak.cy) * 360;
+      const dyPx = (refPos.y - ballStreak.cy) * refH;
 
       if (directedDxPx > 10) {
         forwardBallTrajectory = true;
@@ -576,10 +908,11 @@ export class TeeVisionTracker {
 
         // If 30fps single-frame streak is elongated, cross-check against streak travel speed
         if (config.fps <= 45 && ballStreak.aspectRatio >= 1.8 && ballStreak.lengthPx > 14) {
-          const ballDiam640 = REGULATION_BASEBALL_DIAMETER_M * config.pixelsPerMeter;
-          const travelPx = Math.max(0, ballStreak.lengthPx - ballDiam640);
+          const ballDiamRef = ballDiameterM * config.pixelsPerMeter;
+          const travelPx = Math.max(0, ballStreak.lengthPx - ballDiamRef);
           const exposureSec = 0.45 / Math.max(20, config.fps);
-          const streakMph = (travelPx / Math.max(40, config.pixelsPerMeter) / exposureSec) * MPS_TO_MPH;
+          const streakMph =
+            (travelPx / Math.max(40, config.pixelsPerMeter) / exposureSec) * MPS_TO_MPH;
           if (streakMph > 28 && streakMph < 120) {
             ballExitSpeedMph = ballExitSpeedMph * 0.7 + streakMph * 0.3;
           }
@@ -588,19 +921,21 @@ export class TeeVisionTracker {
     }
 
     // 5. Update adaptive background model (only on calm pixels so moving ball never burns into background)
-    if (!this.bgLuma || this.bgLuma.length !== pixelCount) {
-      this.bgLuma = new Float32Array(normLuma);
+    if (!this.bgLumaValid) {
+      bgLuma.set(normLuma);
+      this.bgLumaValid = true;
     } else if (prevLumaValid) {
-      const bg = this.bgLuma;
-      const prev = this.prevLuma!;
       for (let i = 0; i < pixelCount; i++) {
-        if (Math.abs(normLuma[i] - prev[i]) < 12) {
-          bg[i] = bg[i] * 0.96 + normLuma[i] * 0.04;
+        if (Math.abs(normLuma[i] - prevLuma[i]) < 12) {
+          bgLuma[i] = bgLuma[i] * 0.96 + normLuma[i] * 0.04;
         }
       }
     }
 
+    // Swap prevLuma and normLuma buffer references (zero-GC, no aliasing)
     this.prevLuma = normLuma;
+    this.normLuma = prevLuma;
+    this.prevLumaValid = true;
     this.prevTimestampMs = timestampMs;
     this.prevBarrelTip = detectedBarrelTip;
     this.prevBallPos = detectedBallPos;
@@ -620,6 +955,7 @@ export class TeeVisionTracker {
       detectedBallPos,
       detectedTeeBallPos,
       ballStreak,
+      ballCandidates,
       blurStreakPx,
       globalLumaMean: Math.round(globalLumaMean * 10) / 10,
       flickerCompensated,
@@ -667,6 +1003,7 @@ export class TeeVisionTracker {
       detectedBallPos: null,
       detectedTeeBallPos: null,
       ballStreak: null,
+      ballCandidates: [],
       blurStreakPx: 0,
       globalLumaMean: 0,
       flickerCompensated: false,
@@ -676,29 +1013,61 @@ export class TeeVisionTracker {
   }
 }
 
+function getSourceDimensions(
+  source: HTMLVideoElement | HTMLCanvasElement | ImageBitmap,
+): { width: number; height: number } {
+  if (typeof HTMLVideoElement !== 'undefined' && source instanceof HTMLVideoElement) {
+    return { width: source.videoWidth, height: source.videoHeight };
+  }
+  return { width: source.width, height: source.height };
+}
+
 /**
- * Matches standard white leather baseballs AND bright yellow dimpled batting-cage balls.
+ * Matches standard white leather baseballs AND bright optic-yellow softballs/dimpled cage balls,
+ * applying flicker gain consistently to RGB channels so dim LED troughs still pass.
  */
-function isBaseballColoredPixel(
+export function isBaseballColoredPixel(
   r: number,
   g: number,
   b: number,
   normLuma: number,
   minWhiteLuma: number,
+  flickerGain = 1.0,
+  colorMode: BallColorMode = 'auto',
 ): boolean {
   if (normLuma < minWhiteLuma - 12) return false;
-  const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
-  const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
+
+  const cr = Math.min(255, r * flickerGain);
+  const cg = Math.min(255, g * flickerGain);
+  const cb = Math.min(255, b * flickerGain);
+  const maxC = cr > cg ? (cr > cb ? cr : cb) : cg > cb ? cg : cb;
+  const minC = cr < cg ? (cr < cb ? cr : cb) : cg < cb ? cg : cb;
   const sat = maxC > 0 ? (maxC - minC) / maxC : 0;
 
   // Classic bright white / light gray baseball (tolerates warm indoor cage lighting)
-  if (normLuma >= minWhiteLuma && sat < 0.32) {
+  if (
+    (colorMode === 'white' || colorMode === 'auto') &&
+    normLuma >= minWhiteLuma &&
+    sat < 0.32
+  ) {
     return true;
   }
-  // Bright yellow dimpled cage ball (high R & G, lower B)
-  if (r > 165 && g > 150 && b < 135 && r - b > 45 && g - b > 35) {
-    return true;
+
+  // Bright optic-yellow softball / dimpled cage ball evaluated on flicker-compensated RGB
+  if (colorMode === 'yellow' || colorMode === 'auto') {
+    const yellowScale = Math.min(1, minWhiteLuma / 168);
+    if (
+      cr > 160 * yellowScale &&
+      cg > 148 * yellowScale &&
+      cb < 142 &&
+      cr - cb > 42 * yellowScale &&
+      cg - cb > 34 * yellowScale &&
+      cg >= cr * 0.72
+    ) {
+      return true;
+    }
   }
+
   return false;
 }
 

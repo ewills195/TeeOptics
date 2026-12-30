@@ -1,12 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  attachVideoFrameLoop,
+  calibrateScaleFromBallDiameter,
+  calibrateScaleFromTwoPoints,
   classifyCameraDevices,
   computeVideoCropRect,
   estimateCameraPpm,
   estimateEffectiveHorizontalFovDeg,
+  extractExactVideoFrameTimestampMs,
+  lockCameraCaptureControls,
   pickPreferredCamera,
+  reconcileScaleCalibration,
+  scoreCameraStreamMode,
 } from './cameraController';
+import { REGULATION_BASEBALL_DIAMETER_M } from './physics';
 
 test('classifyCameraDevices ranks Android Camera2 1x rear ahead of aux/ultra-wide and front', () => {
   const options = classifyCameraDevices([
@@ -135,4 +143,151 @@ test('estimateEffectiveHorizontalFovDeg and estimateCameraPpm scale with lens FO
     Math.abs(ppmZoomed / ppmRegular - 3.0) < 0.05,
     `expected ~3x PPM increase for hw=2, sw=1.5, got ${ppmZoomed / ppmRegular}`,
   );
+});
+
+test('lockCameraCaptureControls locks exposure, focus, and white balance where supported', async () => {
+  const applied: unknown[] = [];
+  const mockTrack = {
+    getCapabilities: () => ({
+      exposureMode: ['continuous', 'manual'],
+      focusMode: ['continuous', 'single-shot'],
+      whiteBalanceMode: ['continuous', 'manual'],
+    }),
+    getSettings: () => ({
+      exposureTime: 16,
+      colorTemperature: 4800,
+    }),
+    applyConstraints: async (c: unknown) => {
+      applied.push(c);
+    },
+  } as unknown as MediaStreamTrack;
+
+  const res = await lockCameraCaptureControls(mockTrack);
+  assert.equal(res.exposureLocked, true);
+  assert.equal(res.focusLocked, true);
+  assert.equal(res.whiteBalanceLocked, true);
+  assert.equal(applied.length, 3);
+  assert.deepEqual(res.appliedConstraints, [
+    'exposureMode:manual',
+    'focusMode:single-shot',
+    'whiteBalanceMode:manual',
+  ]);
+
+  // Partial support: unsupported WB & failing focus should never throw or break exposure lock
+  const partialTrack = {
+    getCapabilities: () => ({
+      exposureMode: ['manual'],
+      focusMode: ['manual'],
+    }),
+    getSettings: () => ({}),
+    applyConstraints: async (c: { advanced?: { focusMode?: string }[] }) => {
+      if (c.advanced?.[0]?.focusMode === 'manual') throw new Error('not supported');
+    },
+  } as unknown as MediaStreamTrack;
+
+  const partial = await lockCameraCaptureControls(partialTrack);
+  assert.equal(partial.exposureLocked, true);
+  assert.equal(partial.focusLocked, false);
+  assert.equal(partial.whiteBalanceLocked, false);
+});
+
+test('scoreCameraStreamMode strongly prefers 720p @ 120/60fps over 4K @ 30fps', () => {
+  const s720p120 = scoreCameraStreamMode({ width: 1280, height: 720, fps: 120 });
+  const s720p60 = scoreCameraStreamMode({ width: 1280, height: 720, fps: 60 });
+  const s1080p60 = scoreCameraStreamMode({ width: 1920, height: 1080, fps: 60 });
+  const s4k30 = scoreCameraStreamMode({ width: 3840, height: 2160, fps: 30 });
+
+  assert.ok(s720p120 > s720p60);
+  assert.ok(s720p60 > s1080p60);
+  assert.ok(s720p60 > s4k30);
+});
+
+test('extractExactVideoFrameTimestampMs and attachVideoFrameLoop preserve RVFC timing and drop duplicates', () => {
+  assert.equal(
+    extractExactVideoFrameTimestampMs(
+      { captureTime: 1025.4, mediaTime: 0.5, presentationTime: 1040 },
+      'camera',
+    ),
+    1025.4,
+  );
+  assert.equal(
+    extractExactVideoFrameTimestampMs(
+      { captureTime: 1025.4, mediaTime: 0.5, presentationTime: 1040 },
+      'video',
+    ),
+    500,
+  );
+
+  let nextCb: ((now: DOMHighResTimeStamp, meta: { mediaTime: number; captureTime?: number }) => void) | null = null;
+  let canceled = false;
+  const mockVideo = {
+    readyState: 4,
+    paused: false,
+    requestVideoFrameCallback: (
+      cb: (now: DOMHighResTimeStamp, meta: { mediaTime: number; captureTime?: number }) => void,
+    ) => {
+      nextCb = cb;
+      return 7;
+    },
+    cancelVideoFrameCallback: (id: number) => {
+      if (id === 7) canceled = true;
+    },
+  } as unknown as HTMLVideoElement;
+
+  const received: number[] = [];
+  const detach = attachVideoFrameLoop(
+    mockVideo,
+    (info) => received.push(info.timestampMs),
+    { sourceKind: 'camera' },
+  );
+
+  nextCb!(10, { mediaTime: 0.01, captureTime: 100 });
+  nextCb!(11, { mediaTime: 0.01, captureTime: 100.1 }); // duplicate frame -> suppressed
+  nextCb!(18, { mediaTime: 0.01833, captureTime: 108.33 });
+  detach();
+
+  assert.deepEqual(received, [100, 108.33]);
+  assert.equal(canceled, true);
+});
+
+test('two-point long-span and ball-diameter scale calibration reconcile cleanly', () => {
+  // 28" tee stem = 0.7112m. Vertical span of 142.24px on 360px height => 200 px/m.
+  const twoPt = calibrateScaleFromTwoPoints({
+    p1: { x: 0.45, y: 0.4 },
+    p2: { x: 0.45, y: 0.4 + 142.24 / 360 },
+    referenceInches: 28,
+    label: '28" Tee Stem',
+    frameWidthPx: 640,
+    frameHeightPx: 360,
+  });
+  assert.ok(Math.abs(twoPt.pixelsPerMeter - 200) < 0.3, `Expected ~200 px/m, got ${twoPt.pixelsPerMeter}`);
+  assert.equal(twoPt.scaleReference.label, '28" Tee Stem');
+
+  const ballPpm = calibrateScaleFromBallDiameter({
+    measuredBallDiamPx: REGULATION_BASEBALL_DIAMETER_M * 200 * (480 / 640),
+    ballDiameterM: REGULATION_BASEBALL_DIAMETER_M,
+    processingWidthPx: 480,
+    referenceWidthPx: 640,
+  });
+  assert.ok(Math.abs(ballPpm - 200) < 0.5, `Expected ~200 px/m, got ${ballPpm}`);
+
+  const agreed = reconcileScaleCalibration({
+    twoPointPpm: twoPt.pixelsPerMeter,
+    ballDiameterPpm: ballPpm,
+    distanceEstimatePpm: 185,
+  });
+  assert.equal(agreed.method, 'two-point');
+  assert.equal(agreed.warning, null);
+
+  const diverged = reconcileScaleCalibration({
+    twoPointPpm: 200,
+    ballDiameterPpm: 245,
+    distanceEstimatePpm: 190,
+  });
+  assert.equal(diverged.method, 'two-point');
+  assert.ok(diverged.warning !== null && diverged.warning.includes('disagree'));
+
+  const ballOnly = reconcileScaleCalibration({ ballDiameterPpm: 198, distanceEstimatePpm: 180 });
+  assert.equal(ballOnly.method, 'ball-diameter');
+  assert.equal(ballOnly.pixelsPerMeter, 198);
 });

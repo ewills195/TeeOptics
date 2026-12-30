@@ -9,13 +9,14 @@ import { TeeVisionTracker, type VisionFrameResult } from './visionTracker';
  */
 export class VisionWorkerClient {
   private worker: Worker | null = null;
-  private fallbackTracker = new TeeVisionTracker(480, 270);
+  private fallbackTracker: TeeVisionTracker;
   private busy = false;
   private nextId = 1;
   private latestResult: VisionFrameResult | null = null;
   private pendingResolve: ((res: VisionFrameResult) => void) | null = null;
 
-  constructor() {
+  constructor(procW = 480, procH = 270) {
+    this.fallbackTracker = new TeeVisionTracker(procW, procH);
     if (
       typeof window !== 'undefined' &&
       typeof Worker !== 'undefined' &&
@@ -26,6 +27,9 @@ export class VisionWorkerClient {
         this.worker = new Worker(new URL('./visionWorker.ts', import.meta.url), {
           type: 'module',
         });
+        if (procW !== 480 || procH !== 270) {
+          this.worker.postMessage({ type: 'configure', width: procW, height: procH });
+        }
         this.worker.onmessage = (
           ev: MessageEvent<{ type: 'result'; id: number; result: VisionFrameResult }>,
         ) => {
@@ -45,6 +49,11 @@ export class VisionWorkerClient {
         this.worker = null;
       }
     }
+  }
+
+  public setProcessingSize(width: number, height: number): void {
+    this.fallbackTracker.setProcessingSize(width, height);
+    this.worker?.postMessage({ type: 'configure', width, height });
   }
 
   public isUsingWorker(): boolean {

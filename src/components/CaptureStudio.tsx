@@ -27,6 +27,7 @@ import type {
   Handedness,
   PlayerProfile,
   Point2D,
+  SlowMoRateOverride,
   SwingClip,
   TvLiveStatusPayload,
   VideoProbeMetadata,
@@ -37,6 +38,8 @@ import {
   analyzeImportedVideoFile,
   extractClipAroundVideoTime,
   probeVideoFile,
+  resolveSlowMoTiming,
+  SLOW_MO_RATE_PRESETS,
 } from '../engine/slowMoDecoder';
 import {
   BattingCageSimulator,
@@ -55,6 +58,7 @@ import {
   drawVideoSourceToCanvas,
   enumerateClassifiedCameras,
   estimateCameraPpm,
+  extractExactVideoFrameTimestampMs,
   extractTrackCapabilities,
   openManagedCameraStream,
   probeBestHighFpsForDevice,
@@ -85,6 +89,7 @@ interface LiveRingFrame {
   barrel: Point2D | null;
   ball: Point2D | null;
   ballStreak: BallStreakDetection | null;
+  ballCandidates?: BallStreakDetection[];
   teeBallPresent: boolean;
   teeEnergy: number;
   boxEnergy: number;
@@ -200,6 +205,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
   const [uploadedVideoUrl, setUploadedVideoUrl] = useState<string | null>(null);
   const [videoProbe, setVideoProbe] = useState<VideoProbeMetadata | null>(null);
   const [videoNativeFpsOverride, setVideoNativeFpsOverride] = useState<number | null>(null);
+  const [videoRateOverride, setVideoRateOverride] = useState<SlowMoRateOverride>('auto');
   const [scanningVideo, setScanningVideo] = useState(false);
   const [scanProgress, setScanProgress] = useState<{ pct: number; frames: number }>({
     pct: 0,
@@ -251,6 +257,8 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
   videoProbeRef.current = videoProbe;
   const videoNativeFpsOverrideRef = useRef(videoNativeFpsOverride);
   videoNativeFpsOverrideRef.current = videoNativeFpsOverride;
+  const videoRateOverrideRef = useRef(videoRateOverride);
+  videoRateOverrideRef.current = videoRateOverride;
   const viewTransformRef = useRef(viewTransform);
   viewTransformRef.current = viewTransform;
   const showFramingGridRef = useRef(showFramingGrid);
@@ -279,7 +287,14 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
 
   // Live exact-frame buffers (raw offscreen canvases — JPEG encoding happens ONLY on swing capture)
   const barrelHistoryRef = useRef<{ pt: Point2D; tSec: number }[]>([]);
-  const ballHistoryRef = useRef<{ pt: Point2D; tSec: number; streak: BallStreakDetection | null }[]>([]);
+  const ballHistoryRef = useRef<
+    {
+      pt: Point2D;
+      tSec: number;
+      streak: BallStreakDetection | null;
+      candidates: BallStreakDetection[];
+    }[]
+  >([]);
   const frameRingRef = useRef<LiveRingFrame[]>([]);
   const pendingPostFramesRef = useRef<number>(0);
   const pendingSwingMetaRef = useRef<{ contactTimeMs: number; blurPx: number } | null>(null);
@@ -790,8 +805,9 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
             pt: vision.detectedBallPos,
             tSec: realTimeMs / 1000,
             streak: vision.ballStreak,
+            candidates: vision.ballCandidates,
           });
-          if (ballHistoryRef.current.length > 12) ballHistoryRef.current.shift();
+          if (ballHistoryRef.current.length > 14) ballHistoryRef.current.shift();
         }
 
         // Store EVERY analyzed frame in the ring buffer (no frameCounter % 2 dropping!)
@@ -802,6 +818,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
           barrel: vision.detectedBarrelTip,
           ball: vision.detectedBallPos,
           ballStreak: vision.ballStreak,
+          ballCandidates: vision.ballCandidates,
           teeBallPresent: vision.observation.teeBallPresent,
           teeEnergy: vision.observation.teeMotionEnergy,
           boxEnergy: vision.observation.batterBoxMotionEnergy,
@@ -809,7 +826,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
           flickerCompensated: vision.flickerCompensated,
           instantBatSpeedMph: vision.observation.barrelSpeedMph,
         });
-        if (frameRingRef.current.length > 36) frameRingRef.current.shift();
+        if (frameRingRef.current.length > 38) frameRingRef.current.shift();
 
         if (decision.eventTriggered) {
           const evt: ActivityEvent = {
@@ -821,7 +838,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
             accepted: decision.acceptedSwing,
           };
           if (decision.acceptedSwing) {
-            pendingPostFramesRef.current = 10;
+            pendingPostFramesRef.current = 12;
             pendingSwingMetaRef.current = {
               contactTimeMs: realTimeMs,
               blurPx: vision.blurStreakPx,
@@ -839,7 +856,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
             pendingSwingMetaRef.current = null;
 
             const ring = frameRingRef.current.slice();
-            let contactIdx = Math.max(0, ring.length - 11);
+            let contactIdx = Math.max(0, ring.length - 13);
             let minDelta = Infinity;
             for (let i = 0; i < ring.length; i++) {
               const d = Math.abs(ring[i].tsMs - contactTs);
@@ -850,19 +867,49 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
             }
 
             const recentBarrels = barrelHistoryRef.current.slice(-6);
-            const recentBalls = ballHistoryRef.current.slice(-5);
+            const recentBalls = ballHistoryRef.current
+              .filter((b) => b.tSec >= (contactTs - 1) / 1000)
+              .slice(0, 12);
+
+            const postImpactFrames = recentBalls.map((b, idx) => ({
+              tSec: b.tSec,
+              frameIndex: idx,
+              candidates:
+                b.candidates.length > 0
+                  ? b.candidates
+                  : b.streak
+                    ? [b.streak]
+                    : [
+                        {
+                          x1: b.pt.x,
+                          y1: b.pt.y,
+                          x2: b.pt.x,
+                          y2: b.pt.y,
+                          cx: b.pt.x,
+                          cy: b.pt.y,
+                          lengthPx: 8,
+                          angleDeg: 0,
+                          aspectRatio: 1,
+                          pixelCount: 12,
+                          confidence: 0.6,
+                        },
+                      ],
+            }));
 
             const metrics = buildSwingMetrics({
               barrelPoints: recentBarrels.map((b) => b.pt),
               barrelTimestampsSec: recentBarrels.map((b) => b.tSec),
-              ballPoints: [cfg.teePoint, ...recentBalls.map((b) => b.pt)],
-              ballTimestampsSec: [contactTs / 1000, ...recentBalls.map((b) => b.tSec)],
-              ballStreaks: [null, ...recentBalls.map((b) => b.streak)],
+              ballPoints: recentBalls.map((b) => b.pt),
+              postImpactFrames,
+              teePoint: cfg.teePoint,
               fps: cfg.fps,
               pixelsPerMeter: cfg.pixelsPerMeter,
               launchDirection: cfg.launchDirection,
               blurStreakPx: blurPx,
               rollingShutterMs: cfg.rollingShutterReadoutMs,
+              cameraRollDeg: tiltDegRef.current ?? cfg.cameraRollDeg,
+              ballDiameterM: cfg.ballDiameterM,
+              ballMassKg: cfg.ballMassKg,
             });
 
             // Encode buffered offscreen canvases to JPEG only once per swing (not every frame!)
@@ -879,6 +926,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
                 teeEnergy: f.teeEnergy,
                 batterBoxEnergy: f.boxEnergy,
                 ballStreak: f.ballStreak,
+                ballCandidates: f.ballCandidates,
                 teeBallPresent: f.teeBallPresent,
                 globalLumaMean: f.globalLumaMean,
                 flickerCompensated: f.flickerCompensated,
@@ -952,9 +1000,10 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
     let lastMediaSec = -1;
     let frameTimes: number[] = [];
 
-    const onVideoFrame = (_now: DOMHighResTimeStamp, meta: VideoFrameCallbackMetadata) => {
+    const onVideoFrame = (now: DOMHighResTimeStamp, meta: VideoFrameCallbackMetadata) => {
       if (!scanningVideoRef.current && vid.readyState >= 2 && !vid.paused) {
         const mediaSec = meta.mediaTime;
+        const exactTsMs = extractExactVideoFrameTimestampMs(meta, sourceMode, now);
         if (Math.abs(mediaSec - lastMediaSec) > 0.0004) {
           if (lastMediaSec >= 0 && sourceMode === 'camera') {
             const dt = mediaSec - lastMediaSec;
@@ -970,16 +1019,23 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
           lastMediaSec = mediaSec;
 
           const probe = videoProbeRef.current;
-          const nativeFps =
+          const resolvedTiming =
+            sourceMode === 'video' && probe
+              ? resolveSlowMoTiming({
+                  probe,
+                  rateOverride: videoRateOverrideRef.current,
+                  nativeFpsOverride: videoNativeFpsOverrideRef.current ?? probe.detectedNativeFps,
+                })
+              : {
+                  nativeFps: measuredFpsRef.current || calibrationRef.current.fps,
+                  slowMoFactor: 1,
+                };
+          const realTimeMs =
             sourceMode === 'video'
-              ? videoNativeFpsOverrideRef.current ?? probe?.detectedNativeFps ?? calibrationRef.current.fps
-              : measuredFpsRef.current || calibrationRef.current.fps;
-          const playbackFps = sourceMode === 'video' ? probe?.playbackFps ?? 30 : nativeFps;
-          const slowMoFactor =
-            sourceMode === 'video' && nativeFps > playbackFps * 1.15 ? nativeFps / playbackFps : 1;
-          const realTimeMs = (mediaSec / slowMoFactor) * 1000;
+              ? (mediaSec / resolvedTiming.slowMoFactor) * 1000
+              : exactTsMs;
 
-          processLiveMediaFrame(vid, realTimeMs, mediaSec * 1000, nativeFps, sourceMode);
+          processLiveMediaFrame(vid, realTimeMs, mediaSec * 1000, resolvedTiming.nativeFps, sourceMode);
         }
       }
       handle = rvfcVideo.requestVideoFrameCallback!(onVideoFrame);
@@ -1271,6 +1327,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
 
     const probed = await probeVideoFile(file, videoRef.current);
     setVideoProbe(probed);
+    setVideoRateOverride('auto');
     setVideoNativeFpsOverride(probed.detectedNativeFps);
     onUpdateCalibration({
       ...calibrationRef.current,
@@ -1293,6 +1350,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
         videoEl: vid,
         config: calibrationRef.current,
         probe: videoProbe,
+        rateOverride: videoRateOverride,
         nativeFpsOverride: videoNativeFpsOverride ?? videoProbe.detectedNativeFps,
         startingSwingNumber: swingsCountRef.current + 1,
         onProgress: (pct, frames) => setScanProgress({ pct, frames }),
@@ -1335,6 +1393,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
         centerMediaTimeSec: vid.currentTime,
         config: calibrationRef.current,
         probe: videoProbe,
+        rateOverride: videoRateOverride,
         nativeFpsOverride: videoNativeFpsOverride ?? videoProbe.detectedNativeFps,
         swingNumber: swingsCountRef.current + 1,
       });
@@ -1386,11 +1445,18 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
 
   const latestSwing = sessionSwings[sessionSwings.length - 1] ?? null;
   const fpsInfo = getFrameRateAssessment(calibration.fps);
-  const activeNativeFps = videoNativeFpsOverride ?? videoProbe?.detectedNativeFps ?? calibration.fps;
-  const activeSlowMoRatio =
-    videoProbe && activeNativeFps > videoProbe.playbackFps * 1.15
-      ? Math.round((activeNativeFps / Math.max(1, videoProbe.playbackFps)) * 10) / 10
-      : 1;
+  const resolvedVideoTiming = videoProbe
+    ? resolveSlowMoTiming({
+        probe: videoProbe,
+        rateOverride: videoRateOverride,
+        nativeFpsOverride: videoNativeFpsOverride ?? videoProbe.detectedNativeFps,
+      })
+    : null;
+  const activeNativeFps =
+    resolvedVideoTiming?.nativeFps ?? videoNativeFpsOverride ?? calibration.fps;
+  const activeSlowMoRatio = resolvedVideoTiming
+    ? Math.round(resolvedVideoTiming.slowMoFactor * 10) / 10
+    : 1;
   const isCameraDirector = sourceMode === 'camera' && directorMode;
 
   const sessionClipsList =
@@ -1785,7 +1851,38 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <label
+                    htmlFor="video-slowmo-rate"
+                    className="text-[11px] text-[#8FA1B3] whitespace-nowrap"
+                  >
+                    Slow-Mo Rate
+                  </label>
+                  <select
+                    id="video-slowmo-rate"
+                    value={videoRateOverride}
+                    onChange={(e) => {
+                      const nextRate = e.target.value as SlowMoRateOverride;
+                      setVideoRateOverride(nextRate);
+                      if (videoProbe) {
+                        const resolved = resolveSlowMoTiming({
+                          probe: videoProbe,
+                          rateOverride: nextRate,
+                          nativeFpsOverride: videoNativeFpsOverride ?? videoProbe.detectedNativeFps,
+                        });
+                        setVideoNativeFpsOverride(resolved.nativeFps);
+                        onUpdateCalibration({ ...calibration, fps: resolved.nativeFps });
+                      }
+                    }}
+                    className="min-h-[34px] px-2 rounded-lg bg-[#0B0F14] border border-[#24303F] text-xs font-mono-tabular text-amber-300"
+                  >
+                    {SLOW_MO_RATE_PRESETS.map((preset) => (
+                      <option key={preset.id} value={preset.id}>
+                        {preset.label}
+                      </option>
+                    ))}
+                  </select>
+
                   <label
                     htmlFor="video-native-fps"
                     className="text-[11px] text-[#8FA1B3] whitespace-nowrap"
@@ -1797,6 +1894,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
                     value={activeNativeFps}
                     onChange={(e) => {
                       const nextFps = Number(e.target.value);
+                      setVideoRateOverride('auto');
                       setVideoNativeFpsOverride(nextFps);
                       onUpdateCalibration({ ...calibration, fps: nextFps });
                     }}
@@ -2086,6 +2184,27 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
                   </div>
                 </div>
               </div>
+              {(latestSwing.metrics.measurementConfidence === 'low' ||
+                latestSwing.metrics.measurementConfidence === 'medium') && (
+                <div
+                  className={`mt-3 px-2.5 py-1.5 rounded-lg border text-[11px] leading-snug ${
+                    latestSwing.metrics.measurementConfidence === 'low'
+                      ? 'bg-orange-500/10 border-orange-500/30 text-orange-300'
+                      : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                  }`}
+                >
+                  <span className="font-semibold uppercase mr-1.5">
+                    {latestSwing.metrics.measurementConfidence} confidence
+                  </span>
+                  {latestSwing.metrics.inlierCount !== undefined && (
+                    <span className="font-mono-tabular mr-1.5">
+                      ({latestSwing.metrics.inlierCount} inliers,{' '}
+                      {(latestSwing.metrics.rmsResidualPx ?? 0).toFixed(1)} px RMS)
+                    </span>
+                  )}
+                  {latestSwing.metrics.confidenceReasons?.[0] ?? latestSwing.metrics.measurementNotes}
+                </div>
+              )}
             </>
           ) : (
             <p className="text-sm text-[#8FA1B3]">Waiting for first verified contact off the tee.</p>

@@ -4,11 +4,16 @@ import type {
   CalibrationConfig,
   CapturedFrame,
   Point2D,
+  SlowMoRateOverride,
   SwingClip,
   VideoProbeMetadata,
 } from '../types/baseball';
 import { TeeActivityClassifier } from './activityClassifier';
-import { buildSwingMetrics } from './physics';
+import {
+  buildSwingMetrics,
+  computeEffectiveRollingShutterMs,
+  type PostImpactBallFrame,
+} from './physics';
 import { TeeVisionTracker } from './visionTracker';
 
 export interface Mp4ProbeResult {
@@ -23,9 +28,55 @@ export interface Mp4ProbeResult {
   height: number;
   codec?: string;
   captureFpsTag?: number;
+  sampleTimestampsSec?: number[];
+}
+
+export const SLOW_MO_RATE_PRESETS: {
+  id: SlowMoRateOverride;
+  label: string;
+  factor: number | null;
+  typicalFps: number | null;
+}[] = [
+  { id: 'auto', label: 'Auto Detect', factor: null, typicalFps: null },
+  { id: '1x', label: '1× (30 fps)', factor: 1, typicalFps: 30 },
+  { id: '4x', label: '4× (120 fps)', factor: 4, typicalFps: 120 },
+  { id: '8x', label: '8× (240 fps)', factor: 8, typicalFps: 240 },
+];
+
+export function resolveSlowMoTiming(params: {
+  probe: Pick<VideoProbeMetadata, 'playbackFps' | 'detectedNativeFps'>;
+  rateOverride?: SlowMoRateOverride | 1 | 4 | 8;
+  nativeFpsOverride?: number;
+}): { playbackFps: number; nativeFps: number; slowMoFactor: number } {
+  const playbackFps = Math.max(15, params.probe.playbackFps || 30);
+  const ov = params.rateOverride;
+
+  if (ov === '1x' || ov === 1) {
+    return { playbackFps, nativeFps: playbackFps, slowMoFactor: 1 };
+  }
+  if (ov === '4x' || ov === 4) {
+    return { playbackFps, nativeFps: Math.round(playbackFps * 4), slowMoFactor: 4 };
+  }
+  if (ov === '8x' || ov === 8) {
+    return { playbackFps, nativeFps: Math.round(playbackFps * 8), slowMoFactor: 8 };
+  }
+
+  const nativeFps = params.nativeFpsOverride ?? params.probe.detectedNativeFps;
+  const slowMoFactor =
+    nativeFps > playbackFps * 1.15 ? nativeFps / playbackFps : 1;
+  return { playbackFps, nativeFps, slowMoFactor };
+}
+
+export function mapMediaTimestampsToRealTimeSec(
+  sampleTimestampsSec: number[],
+  slowMoFactor: number,
+): number[] {
+  const safeFactor = Math.max(0.25, slowMoFactor);
+  return sampleTimestampsSec.map((t) => t / safeFactor);
 }
 
 const STANDARD_FPS = [24, 25, 30, 50, 60, 120, 240, 480];
+const MAX_EXTRACTED_SAMPLE_TIMESTAMPS = 20000;
 
 export function snapStandardFps(rawFps: number): number {
   if (!Number.isFinite(rawFps) || rawFps <= 0) return 30;
@@ -190,6 +241,7 @@ export function probeMp4Buffer(buffer: ArrayBuffer): Mp4ProbeResult {
   let height = 0;
   let codec: string | undefined;
   let captureFpsTag: number | undefined;
+  let sampleTimestampsSec: number[] | undefined;
 
   const parseTrack = (trakStart: number, trakEnd: number) => {
     let isVideo = false;
@@ -200,6 +252,8 @@ export function probeMp4Buffer(buffer: ArrayBuffer): Mp4ProbeResult {
     let trackWidth = 0;
     let trackHeight = 0;
     let trackCodec: string | undefined;
+    const sttsRuns: { count: number; delta: number }[] = [];
+    const cttsRuns: { count: number; offset: number }[] = [];
 
     iterateBoxes(view, trakStart, trakEnd, (box) => {
       if (box.type === 'tkhd') {
@@ -249,9 +303,30 @@ export function probeMp4Buffer(buffer: ArrayBuffer): Mp4ProbeResult {
                       const sCount = view.getUint32(cursor, false);
                       const sDelta = view.getUint32(cursor + 4, false);
                       trackSampleCount += sCount;
+                      if (sCount > 0) {
+                        sttsRuns.push({ count: sCount, delta: sDelta });
+                      }
                       if (sDelta > 0 && sCount >= bestCount) {
                         bestCount = sCount;
                         trackDominantDelta = sDelta;
+                      }
+                      cursor += 8;
+                    }
+                  }
+                } else if (stblChild.type === 'ctts') {
+                  const body = stblChild.start + stblChild.headerSize;
+                  if (body + 8 <= stblChild.end) {
+                    const version = view.getUint8(body);
+                    const entryCount = view.getUint32(body + 4, false);
+                    let cursor = body + 8;
+                    for (let i = 0; i < entryCount && cursor + 8 <= stblChild.end; i++) {
+                      const sCount = view.getUint32(cursor, false);
+                      const sOffset =
+                        version === 1
+                          ? view.getInt32(cursor + 4, false)
+                          : view.getUint32(cursor + 4, false);
+                      if (sCount > 0) {
+                        cttsRuns.push({ count: sCount, offset: sOffset });
                       }
                       cursor += 8;
                     }
@@ -285,10 +360,51 @@ export function probeMp4Buffer(buffer: ArrayBuffer): Mp4ProbeResult {
       width = trackWidth;
       height = trackHeight;
       codec = trackCodec;
-      if (trackDominantDelta > 0) {
-        playbackFps = trackTimescale / trackDominantDelta;
-      } else if (durationSec > 0 && trackSampleCount > 0) {
-        playbackFps = trackSampleCount / durationSec;
+
+      // Build exact sorted per-sample presentation timestamps from stts + ctts (up to 20k samples)
+      if (sttsRuns.length > 0 && trackSampleCount > 0 && trackSampleCount <= MAX_EXTRACTED_SAMPLE_TIMESTAMPS) {
+        const dtsTicks: number[] = [];
+        let curTick = 0;
+        for (const run of sttsRuns) {
+          for (let i = 0; i < run.count && dtsTicks.length < MAX_EXTRACTED_SAMPLE_TIMESTAMPS; i++) {
+            dtsTicks.push(curTick);
+            curTick += run.delta;
+          }
+        }
+        const cttsOffsets: number[] = [];
+        if (cttsRuns.length > 0) {
+          for (const run of cttsRuns) {
+            for (let i = 0; i < run.count && cttsOffsets.length < dtsTicks.length; i++) {
+              cttsOffsets.push(run.offset);
+            }
+          }
+        }
+        const ptsTicks = dtsTicks.map((d, idx) => d + (cttsOffsets[idx] ?? 0));
+        ptsTicks.sort((a, b) => a - b);
+        const baseTick = ptsTicks[0] ?? 0;
+        sampleTimestampsSec = ptsTicks.map(
+          (tick) => Math.round(((tick - baseTick) / trackTimescale) * 1_000_000) / 1_000_000,
+        );
+      }
+
+      if (sampleTimestampsSec && sampleTimestampsSec.length >= 3) {
+        const diffs: number[] = [];
+        for (let i = 1; i < sampleTimestampsSec.length; i++) {
+          const d = sampleTimestampsSec[i] - sampleTimestampsSec[i - 1];
+          if (d > 0.0005 && d < 0.25) diffs.push(d);
+        }
+        if (diffs.length > 0) {
+          diffs.sort((a, b) => a - b);
+          const medianDt = diffs[Math.floor(diffs.length / 2)];
+          playbackFps = 1 / medianDt;
+        }
+      }
+      if (playbackFps <= 0) {
+        if (trackDominantDelta > 0) {
+          playbackFps = trackTimescale / trackDominantDelta;
+        } else if (durationSec > 0 && trackSampleCount > 0) {
+          playbackFps = trackSampleCount / durationSec;
+        }
       }
     }
   };
@@ -358,6 +474,7 @@ export function probeMp4Buffer(buffer: ArrayBuffer): Mp4ProbeResult {
     height,
     codec,
     captureFpsTag,
+    sampleTimestampsSec,
   };
 }
 
@@ -416,6 +533,7 @@ export async function probeVideoFile(
       probeMethod: 'mp4-container',
       decodeEngine: hasWebCodecs ? 'webcodecs' : 'video-frame-callback',
       containerCodec: mp4.codec,
+      sampleTimestampsSec: mp4.sampleTimestampsSec,
     };
   }
 
@@ -450,6 +568,7 @@ interface BufferedRawFrame {
   barrelTip: Point2D | null;
   ballPos: Point2D | null;
   ballStreak: BallStreakDetection | null;
+  ballCandidates: BallStreakDetection[];
   teeBallPresent: boolean;
   teeEnergy: number;
   boxEnergy: number;
@@ -457,6 +576,21 @@ interface BufferedRawFrame {
   flickerCompensated: boolean;
   blurStreakPx: number;
   instantBatSpeedMph: number;
+}
+
+function getAspectPreservingProcSize(srcW: number, srcH: number, targetW = 480): {
+  procW: number;
+  procH: number;
+  refW: number;
+  refH: number;
+} {
+  const safeW = srcW > 0 ? srcW : 16;
+  const safeH = srcH > 0 ? srcH : 9;
+  const aspect = safeH / safeW;
+  const procH = Math.max(120, Math.min(540, Math.round(targetW * aspect)));
+  const refW = 640;
+  const refH = Math.max(180, Math.min(900, Math.round(refW * aspect)));
+  return { procW: targetW, procH, refW, refH };
 }
 
 function cloneToOffscreenCanvas(
@@ -491,36 +625,48 @@ function seekVideoExact(video: HTMLVideoElement, targetSec: number): Promise<voi
 /**
  * Exact-frame offline scanner for imported smartphone Slow-Mo clips (30/60/120/240 fps).
  *
- * Uses `requestVideoFrameCallback` (or exact stepping) to inspect every decoded frame using
- * `metadata.mediaTime / slowMoFactor` so 120/240 fps Slow-Mo clips stored at 30 fps playback
- * compute accurate real-world bat speed, exit velocity, and launch angle without dropping frames.
+ * Uses `requestVideoFrameCallback` (or exact MP4 `stts`/`ctts` sample stepping) to inspect every
+ * decoded frame using `mediaTime / slowMoFactor` so Android OEM 120/240 fps Slow-Mo clips muxed
+ * at 30 fps compute accurate real-world bat speed, exit velocity, and launch angle.
  */
 export async function analyzeImportedVideoFile(params: {
   videoEl: HTMLVideoElement;
   config: CalibrationConfig;
   probe: VideoProbeMetadata;
   nativeFpsOverride?: number;
+  rateOverride?: SlowMoRateOverride | 1 | 4 | 8;
   startingSwingNumber: number;
   onProgress?: (pct: number, framesScanned: number) => void;
   abortSignal?: AbortSignal;
 }): Promise<VideoScanResult> {
   const { videoEl, config, probe, startingSwingNumber, onProgress, abortSignal } = params;
 
-  const nativeFps = params.nativeFpsOverride ?? probe.detectedNativeFps;
-  const playbackFps = Math.max(15, probe.playbackFps || 30);
-  const slowMoFactor =
-    nativeFps > playbackFps * 1.15 ? nativeFps / playbackFps : 1;
+  const { playbackFps, nativeFps, slowMoFactor } = resolveSlowMoTiming({
+    probe,
+    rateOverride: params.rateOverride,
+    nativeFpsOverride: params.nativeFpsOverride,
+  });
+
+  const dims = getAspectPreservingProcSize(
+    videoEl.videoWidth || probe.width,
+    videoEl.videoHeight || probe.height,
+    480,
+  );
+  const refW = config.referenceWidthPx ?? dims.refW;
+  const refH = config.referenceHeightPx ?? dims.refH;
 
   const effectiveConfig: CalibrationConfig = {
     ...config,
     fps: nativeFps,
+    referenceWidthPx: refW,
+    referenceHeightPx: refH,
   };
 
-  const tracker = new TeeVisionTracker(480, 270);
+  const tracker = new TeeVisionTracker(dims.procW, dims.procH);
   const classifier = new TeeActivityClassifier(2800);
 
   const preFramesKeep = Math.min(28, Math.max(12, Math.round(nativeFps * 0.16)));
-  const postFramesKeep = Math.min(22, Math.max(10, Math.round(nativeFps * 0.12)));
+  const postFramesKeep = Math.min(24, Math.max(13, Math.round(nativeFps * 0.12)));
   const maxRing = preFramesKeep + postFramesKeep + 4;
 
   const frameRing: BufferedRawFrame[] = [];
@@ -550,30 +696,64 @@ export async function analyzeImportedVideoFile(params: {
 
     const preSlice = ring.slice(Math.max(0, contactIdx - 8), contactIdx + 1);
     const barrelSamples = preSlice.filter((f) => f.barrelTip !== null);
-    const postSlice = ring.slice(contactIdx, Math.min(ring.length, contactIdx + 8));
-    const ballSamples = postSlice.filter((f) => f.ballPos !== null && !f.teeBallPresent);
+    const postSlice = ring.slice(contactIdx, Math.min(ring.length, contactIdx + 13));
+    const ballSamples = postSlice.filter(
+      (f) => !f.teeBallPresent && (f.ballCandidates.length > 0 || f.ballPos !== null),
+    );
 
-    const ballPoints: Point2D[] = [effectiveConfig.teePoint, ...ballSamples.map((s) => s.ballPos!)];
-    const ballTimestampsSec: number[] = [
-      pendingContactRealMs / 1000,
-      ...ballSamples.map((s) => s.realTimeMs / 1000),
-    ];
-    const ballStreaks: (BallStreakDetection | null)[] = [
-      null,
-      ...ballSamples.map((s) => s.ballStreak),
-    ];
+    const postImpactFrames: PostImpactBallFrame[] = ballSamples.map((s, idx) => ({
+      tSec: s.realTimeMs / 1000,
+      frameIndex: idx,
+      candidates:
+        s.ballCandidates.length > 0
+          ? s.ballCandidates
+          : s.ballStreak
+            ? [s.ballStreak]
+            : s.ballPos
+              ? [
+                  {
+                    x1: s.ballPos.x,
+                    y1: s.ballPos.y,
+                    x2: s.ballPos.x,
+                    y2: s.ballPos.y,
+                    cx: s.ballPos.x,
+                    cy: s.ballPos.y,
+                    lengthPx: 8,
+                    angleDeg: 0,
+                    aspectRatio: 1,
+                    pixelCount: 12,
+                    confidence: 0.5,
+                  },
+                ]
+              : [],
+    }));
+
+    const ballPoints: Point2D[] = ballSamples
+      .map((s) =>
+        s.ballPos ?? (s.ballCandidates[0] ? { x: s.ballCandidates[0].cx, y: s.ballCandidates[0].cy } : null),
+      )
+      .filter((pt): pt is Point2D => pt !== null);
+    const visualBallTrail: Point2D[] = [effectiveConfig.teePoint, ...ballPoints];
 
     const metrics = buildSwingMetrics({
       barrelPoints: barrelSamples.map((s) => s.barrelTip!),
       barrelTimestampsSec: barrelSamples.map((s) => s.realTimeMs / 1000),
       ballPoints,
-      ballTimestampsSec,
-      ballStreaks,
+      postImpactFrames,
+      teePoint: effectiveConfig.teePoint,
       fps: nativeFps,
       pixelsPerMeter: effectiveConfig.pixelsPerMeter,
       launchDirection: effectiveConfig.launchDirection,
+      frameWidthPx: refW,
+      frameHeightPx: refH,
       blurStreakPx: pendingPeakBlurPx,
-      rollingShutterMs: effectiveConfig.rollingShutterReadoutMs,
+      rollingShutterMs: computeEffectiveRollingShutterMs(
+        nativeFps,
+        effectiveConfig.rollingShutterReadoutMs,
+      ),
+      cameraRollDeg: effectiveConfig.cameraRollDeg,
+      ballDiameterM: effectiveConfig.ballDiameterM,
+      ballMassKg: effectiveConfig.ballMassKg,
     });
 
     const capturedFrames: CapturedFrame[] = ring.map((raw, idx) => ({
@@ -589,6 +769,7 @@ export async function analyzeImportedVideoFile(params: {
         teeEnergy: raw.teeEnergy,
         batterBoxEnergy: raw.boxEnergy,
         ballStreak: raw.ballStreak,
+        ballCandidates: raw.ballCandidates,
         teeBallPresent: raw.teeBallPresent,
         globalLumaMean: raw.globalLumaMean,
         flickerCompensated: raw.flickerCompensated,
@@ -608,7 +789,7 @@ export async function analyzeImportedVideoFile(params: {
       contactFrameIndex: contactIdx,
       frames: capturedFrames,
       barrelTrail: barrelSamples.map((s) => s.barrelTip!),
-      ballTrail: ballPoints,
+      ballTrail: visualBallTrail,
       sourceType: 'video',
       storedFrameCount: capturedFrames.length,
     };
@@ -637,7 +818,7 @@ export async function analyzeImportedVideoFile(params: {
     const vision = tracker.analyzeSource(videoEl, effectiveConfig, realTimeMs);
     const decision = classifier.processFrame(vision.observation);
 
-    const snapCanvas = cloneToOffscreenCanvas(videoEl, 640, 360);
+    const snapCanvas = cloneToOffscreenCanvas(videoEl, refW, refH);
     frameRing.push({
       canvas: snapCanvas,
       realTimeMs,
@@ -645,6 +826,7 @@ export async function analyzeImportedVideoFile(params: {
       barrelTip: vision.detectedBarrelTip,
       ballPos: vision.detectedBallPos,
       ballStreak: vision.ballStreak,
+      ballCandidates: vision.ballCandidates,
       teeBallPresent: vision.observation.teeBallPresent,
       teeEnergy: vision.observation.teeMotionEnergy,
       boxEnergy: vision.observation.batterBoxMotionEnergy,
@@ -740,6 +922,14 @@ export async function analyzeImportedVideoFile(params: {
         handle = rvfcVideo.requestVideoFrameCallback(onFrame);
         void videoEl.play().catch(() => finish());
       });
+    } else if (probe.sampleTimestampsSec && probe.sampleTimestampsSec.length > 0) {
+      // Exact MP4 stts/ctts sample stepping fallback
+      const totalDur = videoEl.duration || probe.durationSec || Infinity;
+      for (const sampleMediaSec of probe.sampleTimestampsSec) {
+        if (abortSignal?.aborted || sampleMediaSec > totalDur + 0.001) break;
+        await seekVideoExact(videoEl, sampleMediaSec);
+        processOneDecodedFrame(sampleMediaSec);
+      }
     } else {
       // Deterministic frame-step fallback for browsers without requestVideoFrameCallback
       const stepSec = 1 / playbackFps;
@@ -779,40 +969,68 @@ export async function extractClipAroundVideoTime(params: {
   config: CalibrationConfig;
   probe: VideoProbeMetadata;
   nativeFpsOverride?: number;
+  rateOverride?: SlowMoRateOverride | 1 | 4 | 8;
   swingNumber: number;
 }): Promise<SwingClip | null> {
   const { videoEl, centerMediaTimeSec, config, probe, swingNumber } = params;
-  const nativeFps = params.nativeFpsOverride ?? probe.detectedNativeFps;
-  const playbackFps = Math.max(15, probe.playbackFps || 30);
-  const slowMoFactor = nativeFps > playbackFps * 1.15 ? nativeFps / playbackFps : 1;
+  const { playbackFps, nativeFps, slowMoFactor } = resolveSlowMoTiming({
+    probe,
+    rateOverride: params.rateOverride,
+    nativeFpsOverride: params.nativeFpsOverride,
+  });
   const stepSec = 1 / playbackFps;
   const duration = videoEl.duration || probe.durationSec || 0;
   if (duration <= 0) return null;
 
   const preCount = 14;
-  const postCount = 12;
+  const postCount = 13;
   const startSec = Math.max(0, centerMediaTimeSec - preCount * stepSec);
   const endSec = Math.min(duration, centerMediaTimeSec + postCount * stepSec);
 
-  const tracker = new TeeVisionTracker(480, 270);
-  const effectiveConfig: CalibrationConfig = { ...config, fps: nativeFps };
+  const dims = getAspectPreservingProcSize(
+    videoEl.videoWidth || probe.width,
+    videoEl.videoHeight || probe.height,
+    480,
+  );
+  const refW = config.referenceWidthPx ?? dims.refW;
+  const refH = config.referenceHeightPx ?? dims.refH;
+
+  const tracker = new TeeVisionTracker(dims.procW, dims.procH);
+  const effectiveConfig: CalibrationConfig = {
+    ...config,
+    fps: nativeFps,
+    referenceWidthPx: refW,
+    referenceHeightPx: refH,
+  };
+
+  const sampleMediaTimes: number[] =
+    probe.sampleTimestampsSec && probe.sampleTimestampsSec.length > 0
+      ? probe.sampleTimestampsSec.filter((t) => t >= startSec - 0.001 && t <= endSec + 0.001)
+      : [];
+  if (sampleMediaTimes.length < 3) {
+    sampleMediaTimes.length = 0;
+    for (let t = startSec; t <= endSec + stepSec * 0.25; t += stepSec) {
+      sampleMediaTimes.push(Math.min(duration, t));
+    }
+  }
 
   const prevPaused = videoEl.paused;
   videoEl.pause();
 
   const rawFrames: BufferedRawFrame[] = [];
-  for (let t = startSec; t <= endSec + stepSec * 0.25; t += stepSec) {
-    await seekVideoExact(videoEl, Math.min(duration, t));
-    const mt = videoEl.currentTime;
+  for (const targetMediaSec of sampleMediaTimes) {
+    await seekVideoExact(videoEl, targetMediaSec);
+    const mt = probe.sampleTimestampsSec && probe.sampleTimestampsSec.length > 0 ? targetMediaSec : videoEl.currentTime;
     const realTimeMs = (mt / slowMoFactor) * 1000;
     const vision = tracker.analyzeSource(videoEl, effectiveConfig, realTimeMs);
     rawFrames.push({
-      canvas: cloneToOffscreenCanvas(videoEl, 640, 360),
+      canvas: cloneToOffscreenCanvas(videoEl, refW, refH),
       realTimeMs,
       mediaTimeMs: mt * 1000,
       barrelTip: vision.detectedBarrelTip,
       ballPos: vision.detectedBallPos,
       ballStreak: vision.ballStreak,
+      ballCandidates: vision.ballCandidates,
       teeBallPresent: vision.observation.teeBallPresent,
       teeEnergy: vision.observation.teeMotionEnergy,
       boxEnergy: vision.observation.batterBoxMotionEnergy,
@@ -842,25 +1060,62 @@ export async function extractClipAroundVideoTime(params: {
 
   const preSlice = rawFrames.slice(Math.max(0, contactIdx - 8), contactIdx + 1);
   const barrelSamples = preSlice.filter((f) => f.barrelTip !== null);
-  const postSlice = rawFrames.slice(contactIdx, Math.min(rawFrames.length, contactIdx + 8));
-  const ballSamples = postSlice.filter((f) => f.ballPos !== null && !f.teeBallPresent);
+  const postSlice = rawFrames.slice(contactIdx, Math.min(rawFrames.length, contactIdx + 13));
+  const ballSamples = postSlice.filter(
+    (f) => !f.teeBallPresent && (f.ballCandidates.length > 0 || f.ballPos !== null),
+  );
 
-  const ballPoints: Point2D[] = [effectiveConfig.teePoint, ...ballSamples.map((s) => s.ballPos!)];
-  const ballTimestampsSec = [
-    rawFrames[contactIdx].realTimeMs / 1000,
-    ...ballSamples.map((s) => s.realTimeMs / 1000),
-  ];
+  const postImpactFrames: PostImpactBallFrame[] = ballSamples.map((s, idx) => ({
+    tSec: s.realTimeMs / 1000,
+    frameIndex: idx,
+    candidates:
+      s.ballCandidates.length > 0
+        ? s.ballCandidates
+        : s.ballStreak
+          ? [s.ballStreak]
+          : s.ballPos
+            ? [
+                {
+                  x1: s.ballPos.x,
+                  y1: s.ballPos.y,
+                  x2: s.ballPos.x,
+                  y2: s.ballPos.y,
+                  cx: s.ballPos.x,
+                  cy: s.ballPos.y,
+                  lengthPx: 8,
+                  angleDeg: 0,
+                  aspectRatio: 1,
+                  pixelCount: 12,
+                  confidence: 0.5,
+                },
+              ]
+            : [],
+  }));
+
+  const ballPoints: Point2D[] = ballSamples
+    .map((s) =>
+      s.ballPos ?? (s.ballCandidates[0] ? { x: s.ballCandidates[0].cx, y: s.ballCandidates[0].cy } : null),
+    )
+    .filter((pt): pt is Point2D => pt !== null);
 
   const metrics = buildSwingMetrics({
     barrelPoints: barrelSamples.map((s) => s.barrelTip!),
     barrelTimestampsSec: barrelSamples.map((s) => s.realTimeMs / 1000),
     ballPoints,
-    ballTimestampsSec,
-    ballStreaks: [null, ...ballSamples.map((s) => s.ballStreak)],
+    postImpactFrames,
+    teePoint: effectiveConfig.teePoint,
     fps: nativeFps,
     pixelsPerMeter: effectiveConfig.pixelsPerMeter,
     launchDirection: effectiveConfig.launchDirection,
-    rollingShutterMs: effectiveConfig.rollingShutterReadoutMs,
+    frameWidthPx: refW,
+    frameHeightPx: refH,
+    rollingShutterMs: computeEffectiveRollingShutterMs(
+      nativeFps,
+      effectiveConfig.rollingShutterReadoutMs,
+    ),
+    cameraRollDeg: effectiveConfig.cameraRollDeg,
+    ballDiameterM: effectiveConfig.ballDiameterM,
+    ballMassKg: effectiveConfig.ballMassKg,
   });
 
   const frames: CapturedFrame[] = rawFrames.map((r, idx) => ({
@@ -876,6 +1131,7 @@ export async function extractClipAroundVideoTime(params: {
       teeEnergy: r.teeEnergy,
       batterBoxEnergy: r.boxEnergy,
       ballStreak: r.ballStreak,
+      ballCandidates: r.ballCandidates,
       teeBallPresent: r.teeBallPresent,
       globalLumaMean: r.globalLumaMean,
       flickerCompensated: r.flickerCompensated,
@@ -894,7 +1150,7 @@ export async function extractClipAroundVideoTime(params: {
     contactFrameIndex: contactIdx,
     frames,
     barrelTrail: barrelSamples.map((s) => s.barrelTip!),
-    ballTrail: ballPoints,
+    ballTrail: [effectiveConfig.teePoint, ...ballPoints],
     sourceType: 'video',
     storedFrameCount: frames.length,
   };

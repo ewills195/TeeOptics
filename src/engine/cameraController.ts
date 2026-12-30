@@ -5,8 +5,14 @@ import type {
   CameraResolutionPreset,
   CameraTrackCapabilitiesSummary,
   CameraViewTransform,
+  Point2D,
+  ScaleCalibrationReference,
 } from '../types/baseball';
-import { estimatePpmFromTripodDistance } from './physics';
+import {
+  computeScaleCalibrationPpm,
+  estimatePpmFromTripodDistance,
+  REGULATION_BASEBALL_DIAMETER_M,
+} from './physics';
 
 export const RESOLUTION_DIMENSIONS: Record<
   CameraResolutionPreset,
@@ -31,6 +37,8 @@ interface ExtendedTrackCapabilities {
   exposureMode?: string[];
   exposureTime?: RangeCapability;
   exposureCompensation?: RangeCapability;
+  whiteBalanceMode?: string[];
+  colorTemperature?: RangeCapability;
   frameRate?: RangeCapability;
   width?: RangeCapability;
   height?: RangeCapability;
@@ -41,7 +49,11 @@ interface ExtendedTrackSettings {
   zoom?: number;
   torch?: boolean;
   focusDistance?: number;
+  exposureMode?: string;
+  exposureTime?: number;
   exposureCompensation?: number;
+  whiteBalanceMode?: string;
+  colorTemperature?: number;
   frameRate?: number;
   width?: number;
   height?: number;
@@ -52,9 +64,28 @@ export interface ExtendedConstraintSet extends MediaTrackConstraintSet {
   torch?: boolean;
   focusMode?: 'manual' | 'single-shot' | 'continuous';
   focusDistance?: number;
-  exposureMode?: 'manual' | 'continuous';
+  exposureMode?: 'manual' | 'single-shot' | 'continuous';
   exposureTime?: number;
   exposureCompensation?: number;
+  whiteBalanceMode?: 'manual' | 'single-shot' | 'continuous';
+  colorTemperature?: number;
+}
+
+export interface CameraControlLockResult {
+  exposureLocked: boolean;
+  focusLocked: boolean;
+  whiteBalanceLocked: boolean;
+  appliedConstraints: string[];
+}
+
+export interface ExtendedVideoFrameCallbackMetadata {
+  presentationTime?: number;
+  expectedDisplayTime?: number;
+  mediaTime: number;
+  captureTime?: number;
+  presentedFrames?: number;
+  width?: number;
+  height?: number;
 }
 
 export interface VideoCropRect {
@@ -73,6 +104,8 @@ export function createEmptyCapabilitiesSummary(): CameraTrackCapabilitiesSummary
     stepZoom: 0.1,
     supportsTorch: false,
     supportsFocusLock: false,
+    supportsExposureLock: false,
+    supportsWhiteBalanceLock: false,
     supportsFocusDistance: false,
     minFocusDistance: 0,
     maxFocusDistance: 1,
@@ -382,6 +415,9 @@ export function extractTrackCapabilities(track: MediaStreamTrack): {
 
   const focusModes = Array.isArray(rawCaps.focusMode) ? rawCaps.focusMode : [];
   const exposureModes = Array.isArray(rawCaps.exposureMode) ? rawCaps.exposureMode : [];
+  const whiteBalanceModes = Array.isArray(rawCaps.whiteBalanceMode)
+    ? rawCaps.whiteBalanceMode
+    : [];
 
   const supportsHardwareZoom =
     typeof rawCaps.zoom?.min === 'number' &&
@@ -405,6 +441,9 @@ export function extractTrackCapabilities(track: MediaStreamTrack): {
     stepZoom: rawCaps.zoom?.step && rawCaps.zoom.step > 0 ? rawCaps.zoom.step : 0.1,
     supportsTorch: Boolean(rawCaps.torch),
     supportsFocusLock: focusModes.includes('manual') || focusModes.includes('single-shot'),
+    supportsExposureLock: exposureModes.includes('manual') || exposureModes.includes('single-shot'),
+    supportsWhiteBalanceLock:
+      whiteBalanceModes.includes('manual') || whiteBalanceModes.includes('single-shot'),
     supportsFocusDistance,
     minFocusDistance: rawCaps.focusDistance?.min ?? 0,
     maxFocusDistance: rawCaps.focusDistance?.max ?? 1,
@@ -466,6 +505,124 @@ export async function applyTrackConstraintSafe(
   }
 }
 
+/**
+ * Individually locks exposure, focus, and white-balance where supported by the camera track
+ * so indoor lighting flicker or batter movement cannot cause mid-swing AE/AF/AWB pumping.
+ */
+export async function lockCameraCaptureControls(
+  track: MediaStreamTrack | undefined,
+  options?: {
+    lockExposure?: boolean;
+    lockFocus?: boolean;
+    lockWhiteBalance?: boolean;
+  },
+): Promise<CameraControlLockResult> {
+  const result: CameraControlLockResult = {
+    exposureLocked: false,
+    focusLocked: false,
+    whiteBalanceLocked: false,
+    appliedConstraints: [],
+  };
+  if (!track || typeof track.applyConstraints !== 'function') return result;
+
+  const rawCaps = (
+    typeof track.getCapabilities === 'function' ? track.getCapabilities() : {}
+  ) as ExtendedTrackCapabilities;
+  const settings = (
+    typeof track.getSettings === 'function' ? track.getSettings() : {}
+  ) as ExtendedTrackSettings;
+
+  const lockExposure = options?.lockExposure ?? true;
+  const lockFocus = options?.lockFocus ?? true;
+  const lockWhiteBalance = options?.lockWhiteBalance ?? true;
+
+  if (lockExposure && Array.isArray(rawCaps.exposureMode)) {
+    if (rawCaps.exposureMode.includes('manual')) {
+      const constraint: ExtendedConstraintSet = { exposureMode: 'manual' };
+      if (typeof settings.exposureTime === 'number' && settings.exposureTime > 0) {
+        constraint.exposureTime = settings.exposureTime;
+      }
+      if (await applyTrackConstraintSafe(track, constraint)) {
+        result.exposureLocked = true;
+        result.appliedConstraints.push('exposureMode:manual');
+      }
+    } else if (rawCaps.exposureMode.includes('single-shot')) {
+      if (await applyTrackConstraintSafe(track, { exposureMode: 'single-shot' })) {
+        result.exposureLocked = true;
+        result.appliedConstraints.push('exposureMode:single-shot');
+      }
+    }
+  }
+
+  if (lockFocus && Array.isArray(rawCaps.focusMode)) {
+    if (rawCaps.focusMode.includes('manual')) {
+      const constraint: ExtendedConstraintSet = { focusMode: 'manual' };
+      if (typeof settings.focusDistance === 'number' && settings.focusDistance > 0) {
+        constraint.focusDistance = settings.focusDistance;
+      }
+      if (await applyTrackConstraintSafe(track, constraint)) {
+        result.focusLocked = true;
+        result.appliedConstraints.push('focusMode:manual');
+      }
+    } else if (rawCaps.focusMode.includes('single-shot')) {
+      if (await applyTrackConstraintSafe(track, { focusMode: 'single-shot' })) {
+        result.focusLocked = true;
+        result.appliedConstraints.push('focusMode:single-shot');
+      }
+    }
+  }
+
+  if (lockWhiteBalance && Array.isArray(rawCaps.whiteBalanceMode)) {
+    if (rawCaps.whiteBalanceMode.includes('manual')) {
+      const constraint: ExtendedConstraintSet = { whiteBalanceMode: 'manual' };
+      if (typeof settings.colorTemperature === 'number' && settings.colorTemperature > 0) {
+        constraint.colorTemperature = settings.colorTemperature;
+      }
+      if (await applyTrackConstraintSafe(track, constraint)) {
+        result.whiteBalanceLocked = true;
+        result.appliedConstraints.push('whiteBalanceMode:manual');
+      }
+    } else if (rawCaps.whiteBalanceMode.includes('single-shot')) {
+      if (await applyTrackConstraintSafe(track, { whiteBalanceMode: 'single-shot' })) {
+        result.whiteBalanceLocked = true;
+        result.appliedConstraints.push('whiteBalanceMode:single-shot');
+      }
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Scores camera stream modes so 720p @ 120/60fps strongly outranks 4K @ 30fps
+ * (high frame rate minimizes motion blur & rolling-shutter skew for tee tracking).
+ */
+export function scoreCameraStreamMode(params: {
+  width: number;
+  height: number;
+  fps: number;
+}): number {
+  const { width, height, fps } = params;
+  const safeFps = Math.max(0, fps);
+  // Strong frame-rate weighting: 120fps >> 60fps >> 30fps
+  let score = safeFps * 12;
+
+  const is720p = height >= 700 && height <= 760 && width >= 1200 && width <= 1400;
+  const is1080p = height >= 1000 && height <= 1120;
+  const is480p = height >= 460 && height <= 520;
+  const is4kOrAbove = height >= 1800 || width >= 3000;
+
+  if (is720p) score += 260;
+  else if (is1080p) score += 160;
+  else if (is480p) score += 80;
+
+  // Penalize heavy 4K modes that throttle Android processing & lock at 30fps
+  if (is4kOrAbove) {
+    score -= safeFps < 60 ? 500 : 180;
+  }
+  return score;
+}
+
 export interface ManagedCameraResult {
   stream: MediaStream;
   devices: CameraDeviceOption[];
@@ -475,6 +632,7 @@ export interface ManagedCameraResult {
   currentExposureComp: number;
   currentFocusDistance: number;
   negotiatedFps: number;
+  locks?: CameraControlLockResult;
 }
 
 async function openVideoStreamWithFallback(
@@ -484,7 +642,14 @@ async function openVideoStreamWithFallback(
   targetFps: number,
 ): Promise<MediaStream> {
   const { width, height } = RESOLUTION_DIMENSIONS[resolutionPreset];
-  const baseVideo: MediaTrackConstraints = {
+  // Cap resolution on 720p/480p high-FPS requests so Android doesn't silently negotiate 4K @ 30fps
+  const cappedVideo: MediaTrackConstraints = {
+    width: resolutionPreset === '1080p' ? { ideal: width, max: 1920 } : { ideal: width, max: width },
+    height: resolutionPreset === '1080p' ? { ideal: height, max: 1080 } : { ideal: height, max: height },
+    aspectRatio: { ideal: 16 / 9 },
+    frameRate: { ideal: targetFps, min: targetFps >= 60 ? Math.min(30, targetFps) : undefined },
+  };
+  const idealVideo: MediaTrackConstraints = {
     width: { ideal: width },
     height: { ideal: height },
     aspectRatio: { ideal: 16 / 9 },
@@ -492,40 +657,47 @@ async function openVideoStreamWithFallback(
   };
 
   if (deviceId) {
+    for (const constraints of [cappedVideo, idealVideo]) {
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: {
+            ...constraints,
+            deviceId: { exact: deviceId },
+          },
+        });
+      } catch {
+        // Retry with looser constraint set
+      }
+    }
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { deviceId: { exact: deviceId } },
+      });
+    } catch {
+      // Fall through to facingMode fallback
+    }
+  }
+
+  for (const constraints of [cappedVideo, idealVideo]) {
     try {
       return await navigator.mediaDevices.getUserMedia({
         audio: false,
         video: {
-          ...baseVideo,
-          deviceId: { exact: deviceId },
+          ...constraints,
+          facingMode: { ideal: preferredFacing },
         },
       });
     } catch {
-      try {
-        return await navigator.mediaDevices.getUserMedia({
-          audio: false,
-          video: { deviceId: { exact: deviceId } },
-        });
-      } catch {
-        // Fall through to facingMode fallback
-      }
+      // Retry with looser constraint set
     }
   }
 
-  try {
-    return await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: {
-        ...baseVideo,
-        facingMode: { ideal: preferredFacing },
-      },
-    });
-  } catch {
-    return await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: { facingMode: { ideal: preferredFacing } },
-    });
-  }
+  return await navigator.mediaDevices.getUserMedia({
+    audio: false,
+    video: { facingMode: { ideal: preferredFacing } },
+  });
 }
 
 /**
@@ -534,12 +706,14 @@ async function openVideoStreamWithFallback(
  * 2. If labels were hidden pre-permission, opens an initial stream, re-enumerates with labels,
  *    and switches automatically if the browser picked Ultra-Wide instead of the Regular 1x / Front sensor.
  * 3. On logical multi-camera devices with zoom < 1.0x, clamps zoom to 1.0x so default framing is never fisheye.
+ * 4. Locks exposure, focus, and white-balance individually where supported.
  */
 export async function openManagedCameraStream(params: {
   deviceId: string | null;
   preferredFacing: 'environment' | 'user';
   resolutionPreset: CameraResolutionPreset;
   targetFps: number;
+  lockCaptureControls?: boolean;
 }): Promise<ManagedCameraResult> {
   const { deviceId, preferredFacing, resolutionPreset, targetFps } = params;
 
@@ -614,6 +788,11 @@ export async function openManagedCameraStream(params: {
     }
   }
 
+  const locks =
+    params.lockCaptureControls !== false
+      ? await lockCameraCaptureControls(track)
+      : undefined;
+
   const rawFps = track?.getSettings?.().frameRate;
   const negotiatedFps =
     typeof rawFps === 'number' && rawFps >= 15 ? Math.round(rawFps) : Math.min(60, targetFps);
@@ -627,6 +806,119 @@ export async function openManagedCameraStream(params: {
     currentExposureComp: info.currentExposureComp,
     currentFocusDistance: info.currentFocusDistance,
     negotiatedFps,
+    locks,
+  };
+}
+
+/**
+ * Extracts exact per-frame presentation/capture timestamp in milliseconds from
+ * `requestVideoFrameCallback` metadata (`captureTime -> mediaTime -> presentationTime` for live camera;
+ * `mediaTime` for imported video files).
+ */
+export function extractExactVideoFrameTimestampMs(
+  meta: ExtendedVideoFrameCallbackMetadata,
+  sourceKind: 'camera' | 'video',
+  fallbackNowMs?: number,
+): number {
+  if (sourceKind === 'video') {
+    if (Number.isFinite(meta.mediaTime) && meta.mediaTime >= 0) {
+      return meta.mediaTime * 1000;
+    }
+    if (typeof meta.presentationTime === 'number' && Number.isFinite(meta.presentationTime)) {
+      return meta.presentationTime;
+    }
+    return fallbackNowMs ?? 0;
+  }
+
+  if (typeof meta.captureTime === 'number' && Number.isFinite(meta.captureTime) && meta.captureTime > 0) {
+    return meta.captureTime;
+  }
+  if (Number.isFinite(meta.mediaTime) && meta.mediaTime > 0) {
+    return meta.mediaTime * 1000;
+  }
+  if (
+    typeof meta.presentationTime === 'number' &&
+    Number.isFinite(meta.presentationTime) &&
+    meta.presentationTime > 0
+  ) {
+    return meta.presentationTime;
+  }
+  return fallbackNowMs ?? 0;
+}
+
+/**
+ * Attaches a `requestVideoFrameCallback` loop with exact per-frame timestamp extraction,
+ * duplicate-frame suppression, and optional rolling FPS measurement.
+ * Returns a cleanup cancel function.
+ */
+export function attachVideoFrameLoop(
+  videoEl: HTMLVideoElement,
+  onFrame: (info: {
+    timestampMs: number;
+    mediaTimeSec: number;
+    measuredFps: number | null;
+    meta: ExtendedVideoFrameCallbackMetadata;
+  }) => void,
+  options?: {
+    sourceKind?: 'camera' | 'video';
+    shouldProcess?: () => boolean;
+  },
+): () => void {
+  const rvfcVideo = videoEl as HTMLVideoElement & {
+    requestVideoFrameCallback?: (
+      cb: (now: DOMHighResTimeStamp, meta: ExtendedVideoFrameCallbackMetadata) => void,
+    ) => number;
+    cancelVideoFrameCallback?: (id: number) => void;
+  };
+  if (typeof rvfcVideo.requestVideoFrameCallback !== 'function') {
+    return () => {};
+  }
+
+  const sourceKind = options?.sourceKind ?? 'camera';
+  let handle = 0;
+  let cancelled = false;
+  let lastTimestampMs = -Infinity;
+  let lastMediaSec = -1;
+  let deltasSec: number[] = [];
+
+  const tick = (now: DOMHighResTimeStamp, meta: ExtendedVideoFrameCallbackMetadata) => {
+    if (cancelled) return;
+    const canRun = options?.shouldProcess ? options.shouldProcess() : videoEl.readyState >= 2 && !videoEl.paused;
+    if (canRun) {
+      const tsMs = extractExactVideoFrameTimestampMs(meta, sourceKind, now);
+      const mediaSec = Number.isFinite(meta.mediaTime) ? meta.mediaTime : tsMs / 1000;
+      const isDuplicate =
+        Math.abs(tsMs - lastTimestampMs) <= 0.4 && Math.abs(mediaSec - lastMediaSec) <= 0.0004;
+
+      if (!isDuplicate) {
+        let measuredFps: number | null = null;
+        if (lastTimestampMs > -Infinity) {
+          const dtSec = (tsMs - lastTimestampMs) / 1000;
+          if (dtSec > 0.002 && dtSec < 0.2) {
+            deltasSec.push(dtSec);
+            if (deltasSec.length >= 15) {
+              const avgDt = deltasSec.reduce((a, b) => a + b, 0) / deltasSec.length;
+              measuredFps = Math.round(1 / avgDt);
+              deltasSec = [];
+            }
+          }
+        }
+        lastTimestampMs = tsMs;
+        lastMediaSec = mediaSec;
+        onFrame({ timestampMs: tsMs, mediaTimeSec: mediaSec, measuredFps, meta });
+      }
+    }
+    if (!cancelled) {
+      handle = rvfcVideo.requestVideoFrameCallback!(tick);
+    }
+  };
+
+  handle = rvfcVideo.requestVideoFrameCallback(tick);
+  return () => {
+    cancelled = true;
+    if (handle && typeof rvfcVideo.cancelVideoFrameCallback === 'function') {
+      rvfcVideo.cancelVideoFrameCallback(handle);
+    }
   };
 }
 
@@ -648,7 +940,7 @@ async function measureStreamDeliveredFps(
 
   const rvfcVideo = videoEl as HTMLVideoElement & {
     requestVideoFrameCallback?: (
-      cb: (now: DOMHighResTimeStamp, meta: VideoFrameCallbackMetadata) => void,
+      cb: (now: DOMHighResTimeStamp, meta: ExtendedVideoFrameCallbackMetadata) => void,
     ) => number;
     cancelVideoFrameCallback?: (id: number) => void;
   };
@@ -659,8 +951,8 @@ async function measureStreamDeliveredFps(
 
   return await new Promise<number>((resolve) => {
     let handle = 0;
-    let firstMediaSec = -1;
-    let lastMediaSec = -1;
+    let firstTsMs = -1;
+    let lastTsMs = -1;
     let frameCount = 0;
     let done = false;
 
@@ -671,8 +963,8 @@ async function measureStreamDeliveredFps(
       if (handle && typeof rvfcVideo.cancelVideoFrameCallback === 'function') {
         rvfcVideo.cancelVideoFrameCallback(handle);
       }
-      if (frameCount >= 4 && lastMediaSec > firstMediaSec) {
-        const measured = Math.round((frameCount - 1) / (lastMediaSec - firstMediaSec));
+      if (frameCount >= 4 && lastTsMs > firstTsMs) {
+        const measured = Math.round(((frameCount - 1) * 1000) / (lastTsMs - firstTsMs));
         resolve(Math.max(15, Math.min(240, measured)));
       } else {
         resolve(reportedFps || 30);
@@ -680,10 +972,11 @@ async function measureStreamDeliveredFps(
     };
 
     const timer = window.setTimeout(finish, durationMs);
-    const onFrame = (_now: DOMHighResTimeStamp, meta: VideoFrameCallbackMetadata) => {
+    const onFrame = (now: DOMHighResTimeStamp, meta: ExtendedVideoFrameCallbackMetadata) => {
       if (done) return;
-      if (firstMediaSec < 0) firstMediaSec = meta.mediaTime;
-      lastMediaSec = meta.mediaTime;
+      const tsMs = extractExactVideoFrameTimestampMs(meta, 'camera', now);
+      if (firstTsMs < 0) firstTsMs = tsMs;
+      lastTsMs = tsMs;
       frameCount++;
       handle = rvfcVideo.requestVideoFrameCallback!(onFrame);
     };
@@ -701,7 +994,7 @@ export interface HighFpsProbeResult {
 
 /**
  * Tests candidate HFR resolution/FPS combinations on the selected lens and returns
- * the highest actually delivered frame-rate stream.
+ * the highest-scoring stream (preferring 720p @ 120/60fps over 4K @ 30fps).
  */
 export async function probeBestHighFpsForDevice(params: {
   deviceId: string | null;
@@ -719,6 +1012,7 @@ export async function probeBestHighFpsForDevice(params: {
   let bestStream: MediaStream | null = null;
   let bestPreset: CameraResolutionPreset = '720p';
   let bestFps = 0;
+  let bestScore = -Infinity;
 
   for (const cand of candidates) {
     let testStream: MediaStream | null = null;
@@ -730,24 +1024,26 @@ export async function probeBestHighFpsForDevice(params: {
         cand.fps,
       );
       const delivered = await measureStreamDeliveredFps(params.videoEl, testStream, 380);
-      const isBetter =
-        !bestStream ||
-        delivered > bestFps + 4 ||
-        (Math.abs(delivered - bestFps) <= 4 &&
-          cand.preset === '720p' &&
-          bestPreset === '480p');
+      const settings = testStream.getVideoTracks()[0]?.getSettings?.();
+      const dims = RESOLUTION_DIMENSIONS[cand.preset];
+      const modeScore = scoreCameraStreamMode({
+        width: settings?.width ?? dims.width,
+        height: settings?.height ?? dims.height,
+        fps: delivered,
+      });
 
-      if (isBetter) {
+      if (!bestStream || modeScore > bestScore) {
         bestStream?.getTracks().forEach((t) => t.stop());
         bestStream = testStream;
         bestPreset = cand.preset;
         bestFps = delivered;
+        bestScore = modeScore;
       } else {
         testStream.getTracks().forEach((t) => t.stop());
       }
 
-      // Stop early once true high-speed (>=100fps) is confirmed
-      if (bestFps >= 100) break;
+      // Stop early once true 720p high-speed (>=100fps) is confirmed
+      if (cand.preset === '720p' && bestFps >= 100) break;
     } catch {
       testStream?.getTracks().forEach((t) => t.stop());
     }
@@ -769,5 +1065,130 @@ export async function probeBestHighFpsForDevice(params: {
     resolutionPreset: bestPreset,
     measuredFps: bestFps,
     note,
+  };
+}
+
+export const LONG_SPAN_CALIBRATION_PRESETS = [
+  { label: '24" Ref', inches: 24 },
+  { label: '28" Tee Stem', inches: 28 },
+  { label: '30" Tee Stem', inches: 30 },
+  { label: '32" Bat', inches: 32 },
+  { label: '33" Bat', inches: 33 },
+  { label: '34" Bat', inches: 34 },
+] as const;
+
+/**
+ * Computes calibrated pixels-per-meter from a 2-point long-span reference (e.g., 24"-30" tee stem
+ * or 32"-34" bat length), which dramatically reduces pixel-rounding error vs. a single baseball width.
+ */
+export function calibrateScaleFromTwoPoints(params: {
+  p1: Point2D;
+  p2: Point2D;
+  referenceInches: number;
+  label?: string;
+  frameWidthPx?: number;
+  frameHeightPx?: number;
+}): {
+  pixelsPerMeter: number;
+  scaleReference: ScaleCalibrationReference;
+  spanPx: number;
+} {
+  const frameWidthPx = params.frameWidthPx ?? 640;
+  const frameHeightPx = params.frameHeightPx ?? 360;
+  const spanPx = Math.hypot(
+    (params.p2.x - params.p1.x) * frameWidthPx,
+    (params.p2.y - params.p1.y) * frameHeightPx,
+  );
+  const pixelsPerMeter = computeScaleCalibrationPpm(
+    params.p1,
+    params.p2,
+    params.referenceInches,
+    frameWidthPx,
+    frameHeightPx,
+  );
+  return {
+    pixelsPerMeter: Math.round(pixelsPerMeter * 10) / 10,
+    spanPx: Math.round(spanPx * 10) / 10,
+    scaleReference: {
+      p1: { ...params.p1 },
+      p2: { ...params.p2 },
+      referenceInches: params.referenceInches,
+      label: params.label ?? `${params.referenceInches}" Reference`,
+    },
+  };
+}
+
+/**
+ * Computes calibrated pixels-per-meter from a measured ball diameter in pixels.
+ */
+export function calibrateScaleFromBallDiameter(params: {
+  measuredBallDiamPx: number;
+  ballDiameterM?: number;
+  processingWidthPx?: number;
+  referenceWidthPx?: number;
+}): number {
+  const ballDiameterM = params.ballDiameterM ?? REGULATION_BASEBALL_DIAMETER_M;
+  const processingWidthPx = params.processingWidthPx ?? 640;
+  const referenceWidthPx = params.referenceWidthPx ?? 640;
+  if (params.measuredBallDiamPx <= 0 || ballDiameterM <= 0 || processingWidthPx <= 0) {
+    throw new Error('Ball diameter calibration inputs must be positive');
+  }
+  const diamAtRefPx = params.measuredBallDiamPx * (referenceWidthPx / processingWidthPx);
+  return Math.round((diamAtRefPx / ballDiameterM) * 10) / 10;
+}
+
+/**
+ * Reconciles 2-point long-span scale calibration alongside ball-diameter calibration
+ * and tripod-distance estimate, favoring the higher-leverage 2-point span and flagging divergence.
+ */
+export function reconcileScaleCalibration(params: {
+  twoPointPpm?: number | null;
+  ballDiameterPpm?: number | null;
+  distanceEstimatePpm?: number | null;
+}): {
+  pixelsPerMeter: number;
+  method: 'two-point' | 'ball-diameter' | 'distance-estimate';
+  disagreementPct: number | null;
+  warning: string | null;
+} {
+  const { twoPointPpm, ballDiameterPpm, distanceEstimatePpm } = params;
+  const hasTwoPoint = typeof twoPointPpm === 'number' && Number.isFinite(twoPointPpm) && twoPointPpm > 0;
+  const hasBall = typeof ballDiameterPpm === 'number' && Number.isFinite(ballDiameterPpm) && ballDiameterPpm > 0;
+
+  if (hasTwoPoint) {
+    let disagreementPct: number | null = null;
+    let warning: string | null = null;
+    if (hasBall) {
+      disagreementPct = Math.round((Math.abs(twoPointPpm - ballDiameterPpm) / twoPointPpm) * 1000) / 10;
+      if (disagreementPct > 12) {
+        warning = `2-point span (${Math.round(twoPointPpm)} px/m) and ball diameter (${Math.round(ballDiameterPpm)} px/m) disagree by ${disagreementPct}%. Verify both lie in the tee plane.`;
+      }
+    }
+    return {
+      pixelsPerMeter: Math.round(twoPointPpm * 10) / 10,
+      method: 'two-point',
+      disagreementPct,
+      warning,
+    };
+  }
+
+  if (hasBall) {
+    return {
+      pixelsPerMeter: Math.round(ballDiameterPpm * 10) / 10,
+      method: 'ball-diameter',
+      disagreementPct: null,
+      warning: null,
+    };
+  }
+
+  const fallback =
+    typeof distanceEstimatePpm === 'number' && Number.isFinite(distanceEstimatePpm) && distanceEstimatePpm > 0
+      ? distanceEstimatePpm
+      : 200;
+  return {
+    pixelsPerMeter: Math.round(fallback * 10) / 10,
+    method: 'distance-estimate',
+    disagreementPct: null,
+    warning: null,
   };
 }

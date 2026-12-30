@@ -215,6 +215,12 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
               <ShieldCheck className="w-3 h-3" />
               {confidenceBadge.text}
             </span>
+            {activeClip.metrics.inlierCount !== undefined && activeClip.metrics.inlierCount > 0 && (
+              <span className="px-2 py-0.5 rounded-md bg-[#0B0F14] border border-[#24303F] text-[#8FA1B3] font-mono-tabular">
+                {activeClip.metrics.inlierCount} inliers ·{' '}
+                {(activeClip.metrics.rmsResidualPx ?? activeClip.metrics.trajectoryResidualPx ?? 0).toFixed(1)} px
+              </span>
+            )}
             {activeClip.metrics.rollingShutterCorrected && (
               <span className="px-2 py-0.5 rounded-md bg-[#0B0F14] border border-[#24303F] text-[#8FA1B3] font-mono-tabular">
                 RS-Corrected
@@ -572,7 +578,9 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
           </dl>
 
           <p className="text-xs text-[#8FA1B3] leading-relaxed">
-            {activeClip.metrics.measurementNotes ||
+            {(activeClip.metrics.confidenceReasons && activeClip.metrics.confidenceReasons.length > 0
+              ? activeClip.metrics.confidenceReasons.join(' ')
+              : activeClip.metrics.measurementNotes) ||
               (activeClip.metrics.motionBlurCompensated
                 ? 'Motion-blur streak compensation applied for ≤60 fps sensor capture.'
                 : 'Parabolic multi-frame optical tracking with rolling-shutter and Magnus-lift carry modeling.')}

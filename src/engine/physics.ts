@@ -3,16 +3,41 @@ import type {
   BattedBallType,
   FrameRateAssessment,
   MeasurementConfidence,
+  MeasurementConfidenceDetails,
   Point2D,
   SwingMetrics,
 } from '../types/baseball';
 
 export const REGULATION_BASEBALL_DIAMETER_M = 0.0735; // 2.90 inches
+export const REGULATION_BASEBALL_MASS_KG = 0.145; // 5.125 oz
+export const SOFTBALL_11_DIAMETER_M = 0.0889; // 11.0 in circumference / pi (3.50 in diameter)
+export const SOFTBALL_11_MASS_KG = 0.167; // ~5.9 oz
+export const SOFTBALL_12_DIAMETER_M = 0.097; // 12.0 in circumference / pi (3.82 in diameter)
+export const SOFTBALL_12_MASS_KG = 0.191; // ~6.75 oz
 export const INCHES_TO_METERS = 0.0254;
 export const MPS_TO_MPH = 2.236936;
 export const MPH_TO_MPS = 1 / MPS_TO_MPH;
 export const METERS_TO_FEET = 3.28084;
 export const DEFAULT_ROLLING_SHUTTER_MS = 12; // Typical mobile smartphone CMOS row readout (~10-16ms)
+
+export function defaultBallMassKgForDiameter(ballDiameterM: number): number {
+  if (ballDiameterM >= 0.093) return SOFTBALL_12_MASS_KG;
+  if (ballDiameterM >= 0.083) return SOFTBALL_11_MASS_KG;
+  return REGULATION_BASEBALL_MASS_KG;
+}
+
+/**
+ * Scales CMOS rolling-shutter readout duration by measured capture FPS so high-frame-rate
+ * sensor modes (120/240fps) do not over-correct row timing beyond a single frame interval.
+ */
+export function computeEffectiveRollingShutterMs(
+  fps: number,
+  nominalReadoutMs = DEFAULT_ROLLING_SHUTTER_MS,
+): number {
+  if (nominalReadoutMs <= 0) return 0;
+  const safeFps = Math.max(15, Math.min(480, fps));
+  return Math.round(Math.min(nominalReadoutMs, (1000 / safeFps) * 0.78) * 100) / 100;
+}
 
 /**
  * Computes calibrated pixels-per-meter at the perpendicular tee plane.
@@ -234,6 +259,12 @@ export interface BallTrajectorySample {
   streak?: BallStreakDetection | null;
 }
 
+export interface PostImpactBallFrame {
+  tSec: number;
+  candidates: BallStreakDetection[];
+  frameIndex?: number;
+}
+
 export interface ParabolicTrajectoryFit {
   exitVelocityMph: number;
   launchAngleDeg: number;
@@ -243,15 +274,563 @@ export interface ParabolicTrajectoryFit {
   rollingShutterCorrected: boolean;
   motionBlurCompensated: boolean;
   pointsUsed: number;
+  measurementConfidence: 'high' | 'medium' | 'low';
+  inlierCount: number;
+  rmsResidualPx: number;
+  reasons: string[];
+  confidenceDetails: MeasurementConfidenceDetails;
+  inlierPoints?: { x: number; y: number; tSec: number; frameIndex?: number }[];
+  rollCorrected?: boolean;
+}
+
+export interface CarryDistanceOptions {
+  ballDiameterM?: number;
+  ballMassKg?: number;
+  teeHeightM?: number;
+  airDensityKgM3?: number;
+  dragCoefficient?: number;
+}
+
+interface WorldCandidate {
+  framePos: number;
+  frameIndex?: number;
+  rawX: number;
+  rawY: number;
+  tRawSec: number;
+  tEff: number;
+  xM: number;
+  yM: number;
+  streak: BallStreakDetection | null;
+  confidence: number;
+}
+
+function streakAngleDiffDeg(aDeg: number, bDeg: number): number {
+  let diff = Math.abs(aDeg - bDeg) % 180;
+  if (diff > 90) diff = 180 - diff;
+  return diff;
+}
+
+function worldToDirectedImageAngleDeg(
+  vxWorld: number,
+  vyWorld: number,
+  dir: number,
+  cosRoll: number,
+  sinRoll: number,
+): number {
+  const imgVxWorld = dir * vxWorld;
+  const imgVyWorld = vyWorld;
+  const imgVx = imgVxWorld * cosRoll - imgVyWorld * sinRoll;
+  const imgVy = imgVxWorld * sinRoll + imgVyWorld * cosRoll;
+  return (Math.atan2(imgVy, dir * imgVx) * 180) / Math.PI;
+}
+
+function makeFailedFit(params: {
+  fps: number;
+  rollingShutterCorrected: boolean;
+  rollCorrected: boolean;
+  inlierCount: number;
+  reason: string;
+}): ParabolicTrajectoryFit {
+  const assessment = getFrameRateAssessment(params.fps);
+  const reasons = [params.reason];
+  return {
+    exitVelocityMph: 0,
+    launchAngleDeg: 0,
+    estimatedDistanceFt: 0,
+    errorMph: assessment.expectedVelocityErrorMph,
+    residualPx: 0,
+    rollingShutterCorrected: params.rollingShutterCorrected,
+    motionBlurCompensated: false,
+    pointsUsed: params.inlierCount,
+    measurementConfidence: 'low',
+    inlierCount: params.inlierCount,
+    rmsResidualPx: 0,
+    reasons,
+    confidenceDetails: {
+      level: 'low',
+      inlierCount: params.inlierCount,
+      rmsResidualPx: 0,
+      reasons,
+    },
+    inlierPoints: [],
+    rollCorrected: params.rollCorrected,
+  };
+}
+
+function buildConfidenceDetails(params: {
+  fps: number;
+  inlierCount: number;
+  rmsResidualPx: number;
+  extraReasons?: string[];
+}): MeasurementConfidenceDetails {
+  const reasons: string[] = [];
+  let level: 'high' | 'medium' | 'low' = 'high';
+
+  if (params.inlierCount < 2) {
+    level = 'low';
+    reasons.push('Fewer than 2 consistent post-impact ball frames tracked.');
+  } else if (params.rmsResidualPx > 14) {
+    level = 'low';
+    reasons.push(`High trajectory residual (${params.rmsResidualPx} px RMS).`);
+  } else if (params.inlierCount === 2 && params.fps < 50) {
+    level = 'low';
+    reasons.push('Only 2 inlier frames captured at low frame rate (<50 fps).');
+  } else if (params.inlierCount >= 3 && params.rmsResidualPx <= 6.5 && params.fps >= 50) {
+    level = 'high';
+    reasons.push(
+      `Clean multi-frame RANSAC parabolic fit (${params.inlierCount} inliers, ${params.rmsResidualPx} px RMS).`,
+    );
+  } else {
+    level = 'medium';
+    if (params.inlierCount === 2) {
+      reasons.push('Only 2 post-impact inlier frames available for trajectory fit.');
+    }
+    if (params.rmsResidualPx > 6.5) {
+      reasons.push(`Moderate trajectory residual (${params.rmsResidualPx} px RMS).`);
+    }
+    if (params.fps < 50) {
+      reasons.push(`Low capture frame rate (${params.fps} fps) increases uncertainty.`);
+    }
+  }
+
+  if (params.extraReasons && params.extraReasons.length > 0) {
+    reasons.push(...params.extraReasons);
+  }
+
+  return {
+    level,
+    inlierCount: params.inlierCount,
+    rmsResidualPx: params.rmsResidualPx,
+    reasons,
+  };
+}
+
+function imageToWorldPoint(
+  normX: number,
+  normY: number,
+  originX: number,
+  originY: number,
+  frameWidthPx: number,
+  frameHeightPx: number,
+  pixelsPerMeter: number,
+  dir: number,
+  cosRoll: number,
+  sinRoll: number,
+): { xM: number; yM: number } {
+  const imgDxM = ((normX - originX) * frameWidthPx) / pixelsPerMeter;
+  const imgDyUpM = ((originY - normY) * frameHeightPx) / pixelsPerMeter;
+  // Un-rotate clockwise camera roll (rollRad) back to world-level coordinates
+  const wx = imgDxM * cosRoll + imgDyUpM * sinRoll;
+  const wy = -imgDxM * sinRoll + imgDyUpM * cosRoll;
+  return { xM: dir * wx, yM: wy };
+}
+
+function solveLinearParabolicOls(
+  pts: { t: number; xM: number; yM: number }[],
+  g: number,
+): { x0: number; y0: number; vx: number; vy: number } | null {
+  const n = pts.length;
+  if (n < 2) return null;
+
+  let sumT = 0;
+  let sumT2 = 0;
+  let sumX = 0;
+  let sumTX = 0;
+  let sumY = 0;
+  let sumTY = 0;
+
+  for (const p of pts) {
+    const yAdj = p.yM + 0.5 * g * p.t * p.t;
+    sumT += p.t;
+    sumT2 += p.t * p.t;
+    sumX += p.xM;
+    sumTX += p.t * p.xM;
+    sumY += yAdj;
+    sumTY += p.t * yAdj;
+  }
+
+  const denom = n * sumT2 - sumT * sumT;
+  if (Math.abs(denom) < 1e-12) return null;
+
+  const vx = (n * sumTX - sumT * sumX) / denom;
+  const x0 = (sumX - vx * sumT) / n;
+  const vy = (n * sumTY - sumT * sumY) / denom;
+  const y0 = (sumY - vy * sumT) / n;
+  if (!Number.isFinite(vx) || !Number.isFinite(vy)) return null;
+  return { x0, y0, vx, vy };
+}
+
+/**
+ * Multi-Frame RANSAC Parabolic Solver + OLS Refit consuming top-K `ballCandidates` across
+ * post-impact frames `[t_hit + 1 .. t_hit + 12]`.
+ *
+ * - Never derives final Exit Velocity from a single `(teePoint -> frame 1)` delta.
+ * - Applies FPS-scaled rolling-shutter row timestamp compensation `t'_k = t_k + cy * t_readout`.
+ * - Rejects bat/tee/sleeve outliers automatically via streak-orientation alignment
+ *   (`|theta - atan2(vy, vx)| < 18°` when `aspectRatio > 1.8`).
+ * - Rotates coordinates by `cameraRollDeg` so gravity acts strictly vertically and launch angle is roll-corrected.
+ * - Refits `(vx, vy)` via OLS across all inliers and computes RK4 aerodynamic carry distance.
+ */
+export function solveMultiFrameBallTrajectory(params: {
+  frames: PostImpactBallFrame[];
+  teePoint?: Point2D;
+  fps: number;
+  pixelsPerMeter: number;
+  launchDirection: 'right' | 'left';
+  frameWidthPx?: number;
+  frameHeightPx?: number;
+  rollingShutterMs?: number;
+  cameraRollDeg?: number;
+  ballDiameterM?: number;
+  ballMassKg?: number;
+  shutterDutyCycle?: number;
+}): ParabolicTrajectoryFit {
+  const {
+    frames,
+    teePoint,
+    fps,
+    pixelsPerMeter,
+    launchDirection,
+    frameWidthPx = 640,
+    frameHeightPx = 360,
+    cameraRollDeg = 0,
+    ballDiameterM = REGULATION_BASEBALL_DIAMETER_M,
+    ballMassKg,
+    shutterDutyCycle = 0.45,
+  } = params;
+
+  const effectiveReadoutMs =
+    params.rollingShutterMs !== undefined
+      ? params.rollingShutterMs
+      : computeEffectiveRollingShutterMs(fps);
+  const useRollingShutter = effectiveReadoutMs > 0;
+  const rollCorrected = Math.abs(cameraRollDeg) > 0.05;
+
+  const validFrames = frames
+    .filter((f) => Number.isFinite(f.tSec) && f.candidates.length > 0)
+    .slice()
+    .sort((a, b) => a.tSec - b.tSec)
+    .slice(0, 12);
+
+  if (pixelsPerMeter <= 0 || fps <= 0 || validFrames.length < 2) {
+    return makeFailedFit({
+      fps,
+      rollingShutterCorrected: useRollingShutter,
+      rollCorrected,
+      inlierCount: validFrames.length,
+      reason:
+        'Fewer than 2 post-impact ball frames tracked — cannot reliably compute EV from a single frame delta.',
+    });
+  }
+
+  const g = 9.81;
+  const dir = launchDirection === 'right' ? 1 : -1;
+  const rollRad = (cameraRollDeg * Math.PI) / 180;
+  const cosRoll = Math.cos(rollRad);
+  const sinRoll = Math.sin(rollRad);
+
+  const originX = teePoint ? teePoint.x : validFrames[0].candidates[0].cx;
+  const originY = teePoint ? teePoint.y : validFrames[0].candidates[0].cy;
+  const tBase = validFrames[0].tSec;
+
+  const frameGroups: WorldCandidate[][] = validFrames.map((frame, framePos) =>
+    frame.candidates.map((cand) => {
+      const world = imageToWorldPoint(
+        cand.cx,
+        cand.cy,
+        originX,
+        originY,
+        frameWidthPx,
+        frameHeightPx,
+        pixelsPerMeter,
+        dir,
+        cosRoll,
+        sinRoll,
+      );
+      const tEff =
+        (useRollingShutter
+          ? correctRollingShutterTime(frame.tSec, cand.cy, effectiveReadoutMs)
+          : frame.tSec) - tBase;
+      return {
+        framePos,
+        frameIndex: frame.frameIndex,
+        rawX: cand.cx,
+        rawY: cand.cy,
+        tRawSec: frame.tSec,
+        tEff,
+        xM: world.xM,
+        yM: world.yM,
+        streak: cand,
+        confidence: cand.confidence ?? 0.5,
+      };
+    }),
+  );
+
+  // Guard against degenerate identical timestamps across frames
+  const tSpan =
+    frameGroups[frameGroups.length - 1][0].tRawSec - frameGroups[0][0].tRawSec;
+  if (tSpan <= 0.0005) {
+    return makeFailedFit({
+      fps,
+      rollingShutterCorrected: useRollingShutter,
+      rollCorrected,
+      inlierCount: 1,
+      reason: 'Post-impact frames share identical timestamps — insufficient temporal baseline.',
+    });
+  }
+
+  const inlierThresholdPx = Math.max(10, Math.min(22, ballDiameterM * pixelsPerMeter * 0.95));
+  const threshSq = inlierThresholdPx * inlierThresholdPx;
+
+  let bestScore = -Infinity;
+  let bestInliers: WorldCandidate[] = [];
+  let rejectedOrientationCount = 0;
+
+  const orientationAligned = (
+    cand: WorldCandidate,
+    vx: number,
+    vyAtBase: number,
+  ): boolean => {
+    const s = cand.streak;
+    if (!s || s.aspectRatio <= 1.8) return true;
+    const instVy = vyAtBase - g * cand.tEff;
+    const trajAngleImgDeg = worldToDirectedImageAngleDeg(vx, instVy, dir, cosRoll, sinRoll);
+    return streakAngleDiffDeg(s.angleDeg, trajAngleImgDeg) < 18;
+  };
+
+  // Deterministic exhaustive pair RANSAC across distinct post-impact frames
+  for (let i = 0; i < frameGroups.length - 1; i++) {
+    for (let j = i + 1; j < frameGroups.length; j++) {
+      for (const p1 of frameGroups[i]) {
+        for (const p2 of frameGroups[j]) {
+          const dt = p2.tEff - p1.tEff;
+          if (dt <= 0.0005 || dt > 0.35) continue;
+
+          const vx = (p2.xM - p1.xM) / dt;
+          if (vx < 5 || vx > 60) continue;
+
+          const vy1 = (p2.yM - p1.yM + 0.5 * g * dt * dt) / dt;
+          const vyBase = vy1 + g * p1.tEff;
+          const speed = Math.hypot(vx, vyBase);
+          if (speed < 8 || speed > 62) continue;
+
+          const launchDeg = (Math.atan2(vyBase, vx) * 180) / Math.PI;
+          if (launchDeg < -35 || launchDeg > 75) continue;
+
+          const x0 = p1.xM - vx * p1.tEff;
+          const y0 = p1.yM - vyBase * p1.tEff + 0.5 * g * p1.tEff * p1.tEff;
+
+          // Seed pair itself must satisfy streak-orientation alignment when elongated
+          if (!orientationAligned(p1, vx, vyBase) || !orientationAligned(p2, vx, vyBase)) {
+            rejectedOrientationCount++;
+            continue;
+          }
+
+          // Optional teePoint back-projection sanity check
+          let teePenalty = 0;
+          if (teePoint) {
+            const tauHit = -x0 / vx;
+            const yAtTee = y0 + vyBase * tauHit - 0.5 * g * tauHit * tauHit;
+            if (Math.abs(yAtTee) > 0.45 || tauHit < -0.18 || tauHit > 0.015) {
+              continue;
+            }
+            teePenalty = Math.abs(yAtTee) * 10;
+          }
+
+          const currentInliers: WorldCandidate[] = [];
+          let msacErr = 0;
+          let confSum = 0;
+
+          for (const group of frameGroups) {
+            let bestCand: WorldCandidate | null = null;
+            let bestErrSq = threshSq;
+            for (const cand of group) {
+              if (!orientationAligned(cand, vx, vyBase)) continue;
+              const predX = x0 + vx * cand.tEff;
+              const predY = y0 + vyBase * cand.tEff - 0.5 * g * cand.tEff * cand.tEff;
+              const errPx = Math.hypot(cand.xM - predX, cand.yM - predY) * pixelsPerMeter;
+              const errSq = errPx * errPx;
+              if (errSq < bestErrSq) {
+                bestErrSq = errSq;
+                bestCand = cand;
+              }
+            }
+            if (bestCand) {
+              currentInliers.push(bestCand);
+              msacErr += bestErrSq;
+              confSum += bestCand.confidence;
+            } else {
+              msacErr += threshSq;
+            }
+          }
+
+          if (currentInliers.length < 2) continue;
+
+          // Maximize inlier count first, then minimize MSAC error + tee offset, tie-break by confidence
+          const score =
+            currentInliers.length * 10000 -
+            (msacErr / Math.max(1, frameGroups.length)) * 12 +
+            confSum * 4 -
+            teePenalty;
+
+          if (score > bestScore) {
+            bestScore = score;
+            bestInliers = currentInliers;
+          }
+        }
+      }
+    }
+  }
+
+  if (bestInliers.length < 2) {
+    return makeFailedFit({
+      fps,
+      rollingShutterCorrected: useRollingShutter,
+      rollCorrected,
+      inlierCount: bestInliers.length,
+      reason:
+        rejectedOrientationCount > 0
+          ? 'All trajectory candidates were rejected due to streak-orientation mismatch or implausible speed.'
+          : 'Could not find a consistent parabolic trajectory across post-impact frames.',
+    });
+  }
+
+  // OLS Refit across all inliers, with one re-verification pass for orientation & residual tightness
+  const refTime = bestInliers[0].tEff;
+  let activeInliers = bestInliers;
+  let ols = solveLinearParabolicOls(
+    activeInliers.map((p) => ({ t: p.tEff - refTime, xM: p.xM, yM: p.yM })),
+    g,
+  );
+  if (!ols) {
+    return makeFailedFit({
+      fps,
+      rollingShutterCorrected: useRollingShutter,
+      rollCorrected,
+      inlierCount: activeInliers.length,
+      reason: 'Degenerate timestamps prevented parabolic OLS refit.',
+    });
+  }
+
+  if (activeInliers.length >= 3) {
+    const filtered = activeInliers.filter((p) => {
+      const tau = p.tEff - refTime;
+      if (!orientationAligned(p, ols!.vx, ols!.vy + g * refTime)) return false;
+      const predX = ols!.x0 + ols!.vx * tau;
+      const predY = ols!.y0 + ols!.vy * tau - 0.5 * g * tau * tau;
+      const errPx = Math.hypot(p.xM - predX, p.yM - predY) * pixelsPerMeter;
+      return errPx <= inlierThresholdPx * 1.1;
+    });
+    if (filtered.length >= 2 && filtered.length < activeInliers.length) {
+      const refit = solveLinearParabolicOls(
+        filtered.map((p) => ({ t: p.tEff - refTime, xM: p.xM, yM: p.yM })),
+        g,
+      );
+      if (refit && refit.vx >= 5) {
+        activeInliers = filtered;
+        ols = refit;
+      }
+    }
+  }
+
+  let { vx, vy: vyAtRef } = ols;
+  if (vx <= 4) {
+    return makeFailedFit({
+      fps,
+      rollingShutterCorrected: useRollingShutter,
+      rollCorrected,
+      inlierCount: activeInliers.length,
+      reason: 'Fitted forward horizontal velocity was below physical tee-hit threshold.',
+    });
+  }
+
+  // Recover sub-frame impact timing offset when teePoint is known so vy accounts for gravity since contact
+  let vyImpact = vyAtRef;
+  if (teePoint && ols.x0 > 0) {
+    const tauImpact = Math.max(-2.0 / Math.max(15, fps), Math.min(0, -ols.x0 / vx));
+    vyImpact = vyAtRef - g * tauImpact;
+  }
+
+  // Compute RMS fit residual in pixels across OLS inliers
+  let sqErrPx = 0;
+  for (const p of activeInliers) {
+    const tau = p.tEff - refTime;
+    const predX = ols.x0 + vx * tau;
+    const predY = ols.y0 + vyAtRef * tau - 0.5 * g * tau * tau;
+    const errPx = Math.hypot(p.xM - predX, p.yM - predY) * pixelsPerMeter;
+    sqErrPx += errPx * errPx;
+  }
+  const rmsResidualPx = round1(Math.sqrt(sqErrPx / activeInliers.length));
+
+  // Optional streak-length blend ONLY when <= 60fps and only 2 inliers exist
+  let motionBlurCompensated = false;
+  let speedMps = Math.hypot(vx, vyImpact);
+  if (fps <= 60 && activeInliers.length === 2) {
+    const streakSamples = activeInliers
+      .map((p) => p.streak)
+      .filter((s): s is BallStreakDetection => Boolean(s && s.aspectRatio >= 1.8 && s.lengthPx > 14));
+    if (streakSamples.length > 0) {
+      const bestStreak = streakSamples.reduce((a, b) => (b.confidence > a.confidence ? b : a));
+      const ballDiamPx = ballDiameterM * pixelsPerMeter;
+      const travelPx = Math.max(0, bestStreak.lengthPx - ballDiamPx);
+      const exposureSec = shutterDutyCycle / fps;
+      const streakSpeedMps = travelPx / pixelsPerMeter / exposureSec;
+      if (streakSpeedMps > 12 && streakSpeedMps < 55) {
+        speedMps = speedMps * 0.72 + streakSpeedMps * 0.28;
+        const angleRad = Math.atan2(vyImpact, vx);
+        vx = speedMps * Math.cos(angleRad);
+        vyImpact = speedMps * Math.sin(angleRad);
+        motionBlurCompensated = true;
+      }
+    }
+  }
+
+  const exitVelocityMph = round1(Math.min(125, speedMps * MPS_TO_MPH));
+  const launchAngleDeg = round1((Math.atan2(vyImpact, vx) * 180) / Math.PI);
+  const estimatedDistanceFt = estimateCarryDistanceFt(exitVelocityMph, launchAngleDeg, {
+    ballDiameterM,
+    ballMassKg,
+  });
+
+  const confidenceDetails = buildConfidenceDetails({
+    fps,
+    inlierCount: activeInliers.length,
+    rmsResidualPx,
+  });
+  const assessment = getFrameRateAssessment(fps);
+  const residualPenalty = Math.min(4.0, rmsResidualPx * 0.12);
+  const multiPointFactor =
+    activeInliers.length >= 4 ? 0.8 : activeInliers.length === 3 ? 0.92 : 1.1;
+  const errorMph = round1(assessment.expectedVelocityErrorMph * multiPointFactor + residualPenalty);
+
+  return {
+    exitVelocityMph,
+    launchAngleDeg,
+    estimatedDistanceFt,
+    errorMph,
+    residualPx: rmsResidualPx,
+    rollingShutterCorrected: useRollingShutter,
+    motionBlurCompensated,
+    pointsUsed: activeInliers.length,
+    measurementConfidence: confidenceDetails.level,
+    inlierCount: activeInliers.length,
+    rmsResidualPx,
+    reasons: confidenceDetails.reasons,
+    confidenceDetails,
+    inlierPoints: activeInliers.map((p) => ({
+      x: p.rawX,
+      y: p.rawY,
+      tSec: p.tRawSec,
+      frameIndex: p.frameIndex,
+    })),
+    rollCorrected,
+  };
 }
 
 /**
  * Gravity-constrained ordinary least-squares parabolic trajectory fit with rolling-shutter
- * row-time correction:
- *   x(t) = x0 + vx0 * t
- *   y(t) + 0.5 * g * t^2 = y0 + vy0 * t
- * Solving linear OLS on (t, x) and (t, y + 0.5*g*t^2) is numerically exact for >= 2 samples,
- * resilient to noise for 3–6 post-contact frames, and accounts for CMOS rolling shutter.
+ * row-time correction, optional camera-roll correction, streak-orientation filtering, and
+ * structured confidence output.
  */
 export function fitParabolicBallTrajectory(params: {
   samples: BallTrajectorySample[];
@@ -262,6 +841,9 @@ export function fitParabolicBallTrajectory(params: {
   frameHeightPx?: number;
   rollingShutterMs?: number;
   shutterDutyCycle?: number;
+  cameraRollDeg?: number;
+  ballDiameterM?: number;
+  ballMassKg?: number;
 }): ParabolicTrajectoryFit {
   const {
     samples,
@@ -270,148 +852,149 @@ export function fitParabolicBallTrajectory(params: {
     launchDirection,
     frameWidthPx = 640,
     frameHeightPx = 360,
-    rollingShutterMs = DEFAULT_ROLLING_SHUTTER_MS,
     shutterDutyCycle = 0.45,
+    cameraRollDeg = 0,
+    ballDiameterM = REGULATION_BASEBALL_DIAMETER_M,
+    ballMassKg,
   } = params;
 
-  const assessment = getFrameRateAssessment(fps);
+  const effectiveReadoutMs =
+    params.rollingShutterMs !== undefined
+      ? params.rollingShutterMs
+      : computeEffectiveRollingShutterMs(fps);
+  const useRollingShutter = effectiveReadoutMs > 0;
+  const rollCorrected = Math.abs(cameraRollDeg) > 0.05;
+
   if (samples.length < 2 || pixelsPerMeter <= 0 || fps <= 0) {
-    return {
-      exitVelocityMph: 0,
-      launchAngleDeg: 0,
-      estimatedDistanceFt: 0,
-      errorMph: assessment.expectedVelocityErrorMph,
-      residualPx: 0,
-      rollingShutterCorrected: false,
-      motionBlurCompensated: false,
-      pointsUsed: 0,
-    };
+    return makeFailedFit({
+      fps,
+      rollingShutterCorrected: useRollingShutter,
+      rollCorrected,
+      inlierCount: 0,
+      reason: 'Insufficient trajectory samples for parabolic fitting.',
+    });
   }
 
   const g = 9.81;
   const dir = launchDirection === 'right' ? 1 : -1;
-  // Cap to early ballistic flight (first 6 points) before quadratic drag curves vx significantly
-  const rawSlice = samples.slice(0, Math.min(6, samples.length));
-  const useRollingShutter = rollingShutterMs > 0;
+  const rollRad = (cameraRollDeg * Math.PI) / 180;
+  const cosRoll = Math.cos(rollRad);
+  const sinRoll = Math.sin(rollRad);
 
-  // Apply rolling-shutter row-readout correction to each point's timestamp
+  // Cap to early ballistic flight (first 12 points) before quadratic drag curves vx strongly
+  const rawSlice = samples.slice(0, Math.min(12, samples.length));
   const origin = rawSlice[0];
   const tOrigin = useRollingShutter
-    ? correctRollingShutterTime(origin.tSec, origin.y, rollingShutterMs)
+    ? correctRollingShutterTime(origin.tSec, origin.y, effectiveReadoutMs)
     : origin.tSec;
 
-  const pts: { t: number; xM: number; yM: number; yAdjM: number; streak?: BallStreakDetection | null }[] = [];
+  const pts: {
+    t: number;
+    xM: number;
+    yM: number;
+    rawX: number;
+    rawY: number;
+    tSec: number;
+    streak?: BallStreakDetection | null;
+  }[] = [];
   for (let i = 0; i < rawSlice.length; i++) {
     const s = rawSlice[i];
     const tEff =
-      (useRollingShutter ? correctRollingShutterTime(s.tSec, s.y, rollingShutterMs) : s.tSec) -
+      (useRollingShutter ? correctRollingShutterTime(s.tSec, s.y, effectiveReadoutMs) : s.tSec) -
       tOrigin;
     if (i > 0 && (tEff <= pts[pts.length - 1].t + 0.0005 || tEff > 0.35)) {
       continue;
     }
-    const xM = (dir * (s.x - origin.x) * frameWidthPx) / pixelsPerMeter;
-    const yM = ((origin.y - s.y) * frameHeightPx) / pixelsPerMeter;
-    // Reject obvious backward outliers after t = 0
-    if (i > 0 && xM < -0.08) continue;
+    const world = imageToWorldPoint(
+      s.x,
+      s.y,
+      origin.x,
+      origin.y,
+      frameWidthPx,
+      frameHeightPx,
+      pixelsPerMeter,
+      dir,
+      cosRoll,
+      sinRoll,
+    );
+    if (i > 0 && world.xM < -0.08) continue;
     pts.push({
       t: tEff,
-      xM,
-      yM,
-      yAdjM: yM + 0.5 * g * tEff * tEff,
+      xM: world.xM,
+      yM: world.yM,
+      rawX: s.x,
+      rawY: s.y,
+      tSec: s.tSec,
       streak: s.streak,
     });
   }
 
   if (pts.length < 2) {
-    return {
-      exitVelocityMph: 0,
-      launchAngleDeg: 0,
-      estimatedDistanceFt: 0,
-      errorMph: assessment.expectedVelocityErrorMph,
-      residualPx: 0,
+    return makeFailedFit({
+      fps,
       rollingShutterCorrected: useRollingShutter,
-      motionBlurCompensated: false,
-      pointsUsed: pts.length,
-    };
+      rollCorrected,
+      inlierCount: pts.length,
+      reason: 'Fewer than 2 monotonically advancing trajectory points.',
+    });
   }
 
-  // Linear OLS for x(t) = x0 + vx * t and yAdj(t) = y0 + vy * t
-  const n = pts.length;
-  let sumT = 0;
-  let sumT2 = 0;
-  let sumX = 0;
-  let sumTX = 0;
-  let sumY = 0;
-  let sumTY = 0;
-
-  for (const p of pts) {
-    sumT += p.t;
-    sumT2 += p.t * p.t;
-    sumX += p.xM;
-    sumTX += p.t * p.xM;
-    sumY += p.yAdjM;
-    sumTY += p.t * p.yAdjM;
-  }
-
-  const denom = n * sumT2 - sumT * sumT;
-  if (Math.abs(denom) < 1e-12) {
-    return {
-      exitVelocityMph: 0,
-      launchAngleDeg: 0,
-      estimatedDistanceFt: 0,
-      errorMph: assessment.expectedVelocityErrorMph,
-      residualPx: 0,
+  let ols = solveLinearParabolicOls(pts, g);
+  if (!ols || ols.vx <= 4) {
+    return makeFailedFit({
+      fps,
       rollingShutterCorrected: useRollingShutter,
-      motionBlurCompensated: false,
-      pointsUsed: pts.length,
-    };
+      rollCorrected,
+      inlierCount: pts.length,
+      reason: 'Fitted horizontal ball speed was too low or degenerate.',
+    });
   }
 
-  let vx = (n * sumTX - sumT * sumX) / denom;
-  const x0 = (sumX - vx * sumT) / n;
-  let vy = (n * sumTY - sumT * sumY) / denom;
-  const y0 = (sumY - vy * sumT) / n;
+  // Reject misaligned elongated streaks (|theta - atan2(vy, vx)| >= 18 deg when aspectRatio > 1.8)
+  const filtered = pts.filter((p) => {
+    const s = p.streak;
+    if (!s || s.aspectRatio <= 1.8) return true;
+    const instVy = ols!.vy - g * p.t;
+    const trajAngleImgDeg = worldToDirectedImageAngleDeg(ols!.vx, instVy, dir, cosRoll, sinRoll);
+    return streakAngleDiffDeg(s.angleDeg, trajAngleImgDeg) < 18;
+  });
 
-  if (vx <= 4) {
-    return {
-      exitVelocityMph: 0,
-      launchAngleDeg: 0,
-      estimatedDistanceFt: 0,
-      errorMph: assessment.expectedVelocityErrorMph,
-      residualPx: 0,
-      rollingShutterCorrected: useRollingShutter,
-      motionBlurCompensated: false,
-      pointsUsed: pts.length,
-    };
+  let activePts = pts;
+  if (filtered.length >= 2 && filtered.length < pts.length) {
+    const refit = solveLinearParabolicOls(filtered, g);
+    if (refit && refit.vx > 4) {
+      activePts = filtered;
+      ols = refit;
+    }
   }
 
-  // Compute RMS fit residual in pixels to measure trajectory cleanliness
+  let { vx, vy } = ols;
+  const { x0, y0 } = ols;
+
   let sqErrPx = 0;
-  for (const p of pts) {
+  for (const p of activePts) {
     const predX = x0 + vx * p.t;
     const predY = y0 + vy * p.t - 0.5 * g * p.t * p.t;
-    const errM = Math.hypot(p.xM - predX, p.yM - predY);
-    const errPx = errM * pixelsPerMeter;
+    const errPx = Math.hypot(p.xM - predX, p.yM - predY) * pixelsPerMeter;
     sqErrPx += errPx * errPx;
   }
-  const residualPx = round1(Math.sqrt(sqErrPx / n));
+  const rmsResidualPx = round1(Math.sqrt(sqErrPx / activePts.length));
 
   // Supplement with elongated motion-blur streak speed when only 2 points exist at <= 60fps
   let motionBlurCompensated = false;
   let speedMps = Math.hypot(vx, vy);
-  const streakSamples = pts
+  const streakSamples = activePts
     .map((p) => p.streak)
     .filter((s): s is BallStreakDetection => Boolean(s && s.aspectRatio >= 1.8 && s.lengthPx > 14));
 
   if (fps <= 60 && streakSamples.length > 0) {
     const bestStreak = streakSamples.reduce((a, b) => (b.confidence > a.confidence ? b : a));
-    // Subtract nominal baseball diameter in px from total streak length to get pure travel during exposure
-    const ballDiamPx = REGULATION_BASEBALL_DIAMETER_M * pixelsPerMeter;
+    const ballDiamPx = ballDiameterM * pixelsPerMeter;
     const travelPx = Math.max(0, bestStreak.lengthPx - ballDiamPx);
     const exposureSec = shutterDutyCycle / fps;
     const streakSpeedMps = travelPx / pixelsPerMeter / exposureSec;
     if (streakSpeedMps > 12 && streakSpeedMps < 55) {
-      const weight = pts.length === 2 ? 0.32 : 0.18;
+      const weight = activePts.length === 2 ? 0.32 : 0.18;
       speedMps = speedMps * (1 - weight) + streakSpeedMps * weight;
       const angleRad = Math.atan2(vy, vx);
       vx = speedMps * Math.cos(angleRad);
@@ -422,11 +1005,20 @@ export function fitParabolicBallTrajectory(params: {
 
   const exitVelocityMph = round1(Math.min(125, speedMps * MPS_TO_MPH));
   const launchAngleDeg = round1((Math.atan2(vy, vx) * 180) / Math.PI);
-  const estimatedDistanceFt = estimateCarryDistanceFt(exitVelocityMph, launchAngleDeg);
+  const estimatedDistanceFt = estimateCarryDistanceFt(exitVelocityMph, launchAngleDeg, {
+    ballDiameterM,
+    ballMassKg,
+  });
 
-  // Error tightens slightly with more cleanly fitted points, widens if residual is noisy
-  const residualPenalty = Math.min(4.0, residualPx * 0.12);
-  const multiPointFactor = pts.length >= 4 ? 0.85 : pts.length === 3 ? 0.95 : 1.1;
+  const confidenceDetails = buildConfidenceDetails({
+    fps,
+    inlierCount: activePts.length,
+    rmsResidualPx,
+  });
+  const assessment = getFrameRateAssessment(fps);
+  const residualPenalty = Math.min(4.0, rmsResidualPx * 0.12);
+  const multiPointFactor =
+    activePts.length >= 4 ? 0.85 : activePts.length === 3 ? 0.95 : 1.1;
   const errorMph = round1(assessment.expectedVelocityErrorMph * multiPointFactor + residualPenalty);
 
   return {
@@ -434,10 +1026,17 @@ export function fitParabolicBallTrajectory(params: {
     launchAngleDeg,
     estimatedDistanceFt,
     errorMph,
-    residualPx,
+    residualPx: rmsResidualPx,
     rollingShutterCorrected: useRollingShutter,
     motionBlurCompensated,
-    pointsUsed: pts.length,
+    pointsUsed: activePts.length,
+    measurementConfidence: confidenceDetails.level,
+    inlierCount: activePts.length,
+    rmsResidualPx,
+    reasons: confidenceDetails.reasons,
+    confidenceDetails,
+    inlierPoints: activePts.map((p) => ({ x: p.rawX, y: p.rawY, tSec: p.tSec })),
+    rollCorrected,
   };
 }
 
@@ -456,6 +1055,11 @@ export function computeBallTrajectory(
   timestampsSec?: number[],
   rollingShutterMs = 0,
   streaks?: (BallStreakDetection | null)[],
+  options?: {
+    cameraRollDeg?: number;
+    ballDiameterM?: number;
+    ballMassKg?: number;
+  },
 ): {
   exitVelocityMph: number;
   launchAngleDeg: number;
@@ -464,6 +1068,10 @@ export function computeBallTrajectory(
   residualPx?: number;
   rollingShutterCorrected?: boolean;
   motionBlurCompensated?: boolean;
+  measurementConfidence?: 'high' | 'medium' | 'low';
+  inlierCount?: number;
+  rmsResidualPx?: number;
+  reasons?: string[];
 } {
   if (ballPoints.length < 2 || pixelsPerMeter <= 0 || fps <= 0) {
     const assessment = getFrameRateAssessment(fps);
@@ -472,6 +1080,10 @@ export function computeBallTrajectory(
       launchAngleDeg: 0,
       estimatedDistanceFt: 0,
       errorMph: assessment.expectedVelocityErrorMph,
+      measurementConfidence: 'low',
+      inlierCount: ballPoints.length,
+      rmsResidualPx: 0,
+      reasons: ['Fewer than 2 ball positions available.'],
     };
   }
 
@@ -494,6 +1106,9 @@ export function computeBallTrajectory(
     frameWidthPx,
     frameHeightPx,
     rollingShutterMs,
+    cameraRollDeg: options?.cameraRollDeg,
+    ballDiameterM: options?.ballDiameterM,
+    ballMassKg: options?.ballMassKg,
   });
 
   return {
@@ -504,17 +1119,22 @@ export function computeBallTrajectory(
     residualPx: fit.residualPx,
     rollingShutterCorrected: fit.rollingShutterCorrected,
     motionBlurCompensated: fit.motionBlurCompensated,
+    measurementConfidence: fit.measurementConfidence,
+    inlierCount: fit.inlierCount,
+    rmsResidualPx: fit.rmsResidualPx,
+    reasons: fit.reasons,
   };
 }
 
 /**
- * Estimates baseball carry distance (feet) using 2D aerodynamic trajectory integration with
- * quadratic drag (Cd ~ 0.34) AND backspin Magnus lift (spin rate estimated from launch angle
- * & exit velocity for tee hits, ~1200-2800 rpm), starting from tee height (~0.95m).
+ * Estimates ball carry distance (feet) using 4th-order Runge-Kutta (RK4) 2D aerodynamic
+ * trajectory integration with quadratic drag AND backspin Magnus lift, parameterized by
+ * ball mass & diameter (supports baseballs and 11"/12" softballs).
  */
 export function estimateCarryDistanceFt(
   exitVelocityMph: number,
   launchAngleDeg: number,
+  options?: CarryDistanceOptions,
 ): number {
   if (exitVelocityMph <= 15) return 0;
   const v0 = exitVelocityMph * MPH_TO_MPS;
@@ -522,48 +1142,104 @@ export function estimateCarryDistanceFt(
   let vx = v0 * Math.cos(rad);
   let vy = v0 * Math.sin(rad);
   let x = 0;
-  let y = 0.95; // Tee height in meters
+  let y = options?.teeHeightM ?? 0.95; // Tee height in meters
 
-  // Standard sea-level baseball constants: m = 0.145 kg, r = 0.03675 m, rho = 1.225 kg/m^3
-  // Area A = pi * r^2 = 0.004243 m^2; 0.5 * rho * A / m = 0.01792 m^-1
-  const aeroBase = 0.01792;
-  const cd = 0.34;
-  const radiusM = REGULATION_BASEBALL_DIAMETER_M / 2;
+  const ballDiameterM =
+    options?.ballDiameterM && options.ballDiameterM > 0.03
+      ? options.ballDiameterM
+      : REGULATION_BASEBALL_DIAMETER_M;
+  const ballMassKg =
+    options?.ballMassKg && options.ballMassKg > 0.02
+      ? options.ballMassKg
+      : defaultBallMassKgForDiameter(ballDiameterM);
+  const airDensity = options?.airDensityKgM3 ?? 1.225;
+  const cd = options?.dragCoefficient ?? 0.34;
+  const radiusM = ballDiameterM / 2;
+  const areaM2 = Math.PI * radiusM * radiusM;
+  const aeroBase = (0.5 * airDensity * areaM2) / ballMassKg;
   const g = 9.81;
   const dt = 0.01;
 
-  // Estimate realistic tee-hit backspin rate (rad/s):
-  // Ground balls (<8°) often have slight topspin or low backspin; line drives & fly balls (12°–38°)
-  // carry 1400–2800 rpm backspin depending on launch angle & exit velocity.
+  // Estimate realistic tee-hit backspin rate (rad/s)
   const backspinRpm =
     launchAngleDeg < 5
       ? -300
-      : Math.min(2900, 900 + Math.max(0, launchAngleDeg - 5) * 48 + Math.max(0, exitVelocityMph - 70) * 14);
-  let omega = (backspinRpm * 2 * Math.PI) / 60; // rad/s (positive = backspin = upward lift)
+      : Math.min(
+          2900,
+          900 +
+            Math.max(0, launchAngleDeg - 5) * 48 +
+            Math.max(0, exitVelocityMph - 70) * 14,
+        );
+  let omega = (backspinRpm * 2 * Math.PI) / 60;
+
+  const accel = (vxS: number, vyS: number, omegaS: number): { ax: number; ay: number } => {
+    const v = Math.hypot(vxS, vyS);
+    if (v < 0.5) return { ax: 0, ay: -g };
+    const spinParam = (radiusM * Math.abs(omegaS)) / v;
+    const clMag = spinParam > 0.001 ? Math.min(0.32, 1 / (2.32 + 0.4 / spinParam)) : 0;
+    const cl = omegaS >= 0 ? clMag : -clMag;
+    const dragAccel = aeroBase * cd * v;
+    const liftAccel = aeroBase * cl * v;
+    return {
+      ax: -dragAccel * vxS - liftAccel * vyS,
+      ay: -g - dragAccel * vyS + liftAccel * vxS,
+    };
+  };
 
   for (let step = 0; step < 1200 && y > 0; step++) {
     const v = Math.hypot(vx, vy);
     if (v < 0.5) break;
 
-    // Spin parameter S = r * |omega| / v; empirical baseball lift coefficient Cl = 1 / (2.32 + 0.4 / S)
-    const spinParam = (radiusM * Math.abs(omega)) / v;
-    const clMag = spinParam > 0.001 ? Math.min(0.32, 1 / (2.32 + 0.4 / spinParam)) : 0;
-    const cl = omega >= 0 ? clMag : -clMag;
+    const prevX = x;
+    const prevY = y;
+    const w0 = omega;
+    const wMid = omega * Math.exp(-0.015 * dt);
+    const wEnd = omega * Math.exp(-0.03 * dt);
 
-    // Drag opposes velocity; Magnus lift acts perpendicular to velocity (rotated +90 deg for backspin)
-    const dragAccel = aeroBase * cd * v;
-    const liftAccel = aeroBase * cl * v;
+    // RK4 stages
+    const a1 = accel(vx, vy, w0);
+    const k1vx = a1.ax;
+    const k1vy = a1.ay;
+    const k1x = vx;
+    const k1y = vy;
 
-    const ax = -dragAccel * vx - liftAccel * vy;
-    const ay = -g - dragAccel * vy + liftAccel * vx;
+    const vx2 = vx + 0.5 * dt * k1vx;
+    const vy2 = vy + 0.5 * dt * k1vy;
+    const a2 = accel(vx2, vy2, wMid);
+    const k2vx = a2.ax;
+    const k2vy = a2.ay;
+    const k2x = vx2;
+    const k2y = vy2;
 
-    vx += ax * dt;
-    vy += ay * dt;
-    x += vx * dt;
-    y += vy * dt;
+    const vx3 = vx + 0.5 * dt * k2vx;
+    const vy3 = vy + 0.5 * dt * k2vy;
+    const a3 = accel(vx3, vy3, wMid);
+    const k3vx = a3.ax;
+    const k3vy = a3.ay;
+    const k3x = vx3;
+    const k3y = vy3;
 
-    // Gentle aerodynamic spin decay (~3% per second)
-    omega *= 1 - 0.03 * dt;
+    const vx4 = vx + dt * k3vx;
+    const vy4 = vy + dt * k3vy;
+    const a4 = accel(vx4, vy4, wEnd);
+    const k4vx = a4.ax;
+    const k4vy = a4.ay;
+    const k4x = vx4;
+    const k4y = vy4;
+
+    vx += (dt / 6) * (k1vx + 2 * k2vx + 2 * k3vx + k4vx);
+    vy += (dt / 6) * (k1vy + 2 * k2vy + 2 * k3vy + k4vy);
+    x += (dt / 6) * (k1x + 2 * k2x + 2 * k3x + k4x);
+    y += (dt / 6) * (k1y + 2 * k2y + 2 * k3y + k4y);
+    omega = wEnd;
+
+    // Linear ground-impact interpolation for sub-step accuracy
+    if (y <= 0 && prevY > 0 && prevY - y > 1e-9) {
+      const frac = prevY / (prevY - y);
+      x = prevX + frac * (x - prevX);
+      y = 0;
+      break;
+    }
   }
 
   return Math.max(0, Math.round(x * METERS_TO_FEET));
@@ -595,9 +1271,28 @@ export function isSweetSpotContact(
   return launchAngleDeg >= 8 && launchAngleDeg <= 32 && smashFactor >= 1.15;
 }
 
+function pointToSyntheticCandidate(pt: Point2D, streak?: BallStreakDetection | null): BallStreakDetection {
+  if (streak) return streak;
+  return {
+    x1: pt.x,
+    y1: pt.y,
+    x2: pt.x,
+    y2: pt.y,
+    cx: pt.x,
+    cy: pt.y,
+    lengthPx: 8,
+    angleDeg: 0,
+    aspectRatio: 1,
+    pixelCount: 12,
+    confidence: 0.75,
+  };
+}
+
 export function buildSwingMetrics(params: {
   barrelPoints: Point2D[];
   ballPoints: Point2D[];
+  postImpactFrames?: PostImpactBallFrame[];
+  teePoint?: Point2D;
   fps: number;
   pixelsPerMeter: number;
   launchDirection: 'right' | 'left';
@@ -608,9 +1303,16 @@ export function buildSwingMetrics(params: {
   ballTimestampsSec?: number[];
   ballStreaks?: (BallStreakDetection | null)[];
   rollingShutterMs?: number;
+  cameraRollDeg?: number;
+  ballDiameterM?: number;
+  ballMassKg?: number;
 }): SwingMetrics {
   const width = params.frameWidthPx ?? 640;
   const height = params.frameHeightPx ?? 360;
+  const effectiveShutterMs = computeEffectiveRollingShutterMs(
+    params.fps,
+    params.rollingShutterMs ?? DEFAULT_ROLLING_SHUTTER_MS,
+  );
 
   const bat = computeBatSpeedMph(
     params.barrelPoints,
@@ -622,17 +1324,52 @@ export function buildSwingMetrics(params: {
     0.45,
     params.barrelTimestampsSec,
   );
-  const ball = computeBallTrajectory(
-    params.ballPoints,
-    params.fps,
-    params.pixelsPerMeter,
-    params.launchDirection,
-    width,
-    height,
-    params.ballTimestampsSec,
-    params.rollingShutterMs ?? DEFAULT_ROLLING_SHUTTER_MS,
-    params.ballStreaks,
-  );
+
+  // Build post-impact multi-frame candidate list; never derive EV from a single (teePoint -> frame 1) delta
+  let solverFrames: PostImpactBallFrame[];
+  if (params.postImpactFrames && params.postImpactFrames.length > 0) {
+    solverFrames = params.postImpactFrames;
+  } else {
+    const dt = 1 / Math.max(15, params.fps);
+    const useTs =
+      Array.isArray(params.ballTimestampsSec) &&
+      params.ballTimestampsSec.length === params.ballPoints.length;
+    const rawPts = params.ballPoints.map((pt, idx) => ({
+      pt,
+      tSec: useTs ? params.ballTimestampsSec![idx] : idx * dt,
+      streak: params.ballStreaks?.[idx] ?? null,
+    }));
+
+    // Strip leading teePoint so a single post-impact frame can never fabricate EV via tee->frame1
+    if (
+      params.teePoint &&
+      rawPts.length > 0 &&
+      Math.hypot(rawPts[0].pt.x - params.teePoint.x, rawPts[0].pt.y - params.teePoint.y) < 1e-4
+    ) {
+      rawPts.shift();
+    }
+
+    solverFrames = rawPts.map((entry, idx) => ({
+      tSec: entry.tSec,
+      frameIndex: idx,
+      candidates: [pointToSyntheticCandidate(entry.pt, entry.streak)],
+    }));
+  }
+
+  const ball = solveMultiFrameBallTrajectory({
+    frames: solverFrames,
+    teePoint: params.teePoint,
+    fps: params.fps,
+    pixelsPerMeter: params.pixelsPerMeter,
+    launchDirection: params.launchDirection,
+    frameWidthPx: width,
+    frameHeightPx: height,
+    rollingShutterMs: effectiveShutterMs,
+    cameraRollDeg: params.cameraRollDeg,
+    ballDiameterM: params.ballDiameterM,
+    ballMassKg: params.ballMassKg,
+  });
+
   const attackAngleDeg = computeAttackAngleDeg(
     params.barrelPoints,
     params.launchDirection,
@@ -644,33 +1381,29 @@ export function buildSwingMetrics(params: {
   const battedBallType = classifyBattedBall(ball.launchAngleDeg);
   const sweetSpot = isSweetSpotContact(ball.launchAngleDeg, smashFactor);
 
-  // Explicit confidence assessment — never disguise unmeasured swings as verified telemetry
-  let measurementConfidence: MeasurementConfidence = 'high';
-  const notes: string[] = [];
+  // Explicit confidence assessment — never disguise unmeasured or low-confidence swings
+  let measurementConfidence: MeasurementConfidence = ball.measurementConfidence;
+  const reasons = [...ball.reasons];
 
   if (ball.exitVelocityMph <= 0 && bat.batSpeedMph <= 0) {
     measurementConfidence = 'unmeasured';
-    notes.push('Insufficient tracked ball and barrel frames to compute speeds.');
+    reasons.splice(0, reasons.length, 'Insufficient tracked ball and barrel frames to compute speeds.');
   } else if (ball.exitVelocityMph <= 0) {
     measurementConfidence = 'low';
-    notes.push('Ball streak was not cleanly tracked in the forward launch cone.');
+    if (reasons.length === 0) {
+      reasons.push('Ball streak was not cleanly tracked in the forward launch cone.');
+    }
   } else if (bat.batSpeedMph <= 0) {
     measurementConfidence = 'low';
-    notes.push('Pre-contact barrel frames were missed; exit velocity only.');
-  } else if (
-    params.ballPoints.length < 3 ||
-    (ball.residualPx !== undefined && ball.residualPx > 14) ||
-    params.fps < 50
-  ) {
-    measurementConfidence = 'medium';
-    if (params.fps < 50) notes.push('Low FPS capture — blur-assisted estimate.');
-    if (params.ballPoints.length < 3) notes.push('Only 2 ball frames tracked in launch cone.');
-    if (ball.residualPx !== undefined && ball.residualPx > 14) {
-      notes.push(`Elevated parabolic fit residual (${ball.residualPx} px).`);
-    }
-  } else {
-    notes.push('Multi-frame parabolic trajectory fit with rolling-shutter correction.');
+    reasons.push('Pre-contact barrel frames were missed; exit velocity only.');
   }
+
+  const confidenceDetails: MeasurementConfidenceDetails = {
+    level: measurementConfidence === 'unmeasured' ? 'low' : measurementConfidence,
+    inlierCount: ball.inlierCount,
+    rmsResidualPx: ball.rmsResidualPx,
+    reasons,
+  };
 
   // Biomechanical contact efficiency index (0-100) combining smash factor & launch window
   const angleDistanceFromIdeal = Math.abs(ball.launchAngleDeg - 18);
@@ -699,10 +1432,14 @@ export function buildSwingMetrics(params: {
     capturedFps: params.fps,
     motionBlurCompensated: Boolean(bat.motionBlurCompensated || ball.motionBlurCompensated),
     measurementConfidence,
-    measurementNotes: notes.join(' '),
+    measurementConfidenceDetails: confidenceDetails,
+    inlierCount: ball.inlierCount,
+    rmsResidualPx: ball.rmsResidualPx,
+    confidenceReasons: reasons,
+    measurementNotes: reasons.join(' '),
     rollingShutterCorrected: Boolean(ball.rollingShutterCorrected),
     magnusLiftIncluded: true,
-    trajectoryResidualPx: ball.residualPx ?? 0,
+    trajectoryResidualPx: ball.rmsResidualPx,
   };
 }
 
