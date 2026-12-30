@@ -1,7 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Box,
   ChevronLeft,
   ChevronRight,
+  Columns2,
+  Film,
   Lock,
   Maximize2,
   Minimize2,
@@ -28,7 +31,14 @@ import {
   TvSyncSession,
 } from '../engine/tvSync';
 import { ReplayCanvas } from './ReplayCanvas';
+import { SwingSim3D } from './SwingSim3D';
+import {
+  frameIndexToSwingProgress,
+  swingProgressToFrameIndex,
+} from '../engine/swingKinematics';
 import { QrCodeSvg } from './QrCodeSvg';
+
+type TvViewMode = '2d' | '3d' | 'split';
 
 const DEFAULT_TV_OVERLAYS: OverlaySettings = {
   showBatPath: true,
@@ -66,11 +76,15 @@ export const FireTvReceiver: React.FC = () => {
   const [transferProgress, setTransferProgress] = useState<number | null>(null);
 
   const [frameIndex, setFrameIndex] = useState<number>(0);
+  const [swingProgress, setSwingProgress] = useState<number>(0.5);
+  const [viewMode, setViewMode] = useState<TvViewMode>('2d');
   const [playing, setPlaying] = useState<boolean>(true);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
 
   const sessionRef = useRef<TvSyncSession | null>(null);
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
+  const progressRef = useRef<number>(0.5);
+  progressRef.current = swingProgress;
 
   const clearVolatileSession = useCallback(() => {
     setClips([]);
@@ -79,6 +93,7 @@ export const FireTvReceiver: React.FC = () => {
     setLiveStatus(null);
     setTransferProgress(null);
     setFrameIndex(0);
+    setSwingProgress(0.5);
   }, []);
 
   // Acquire Wake Lock so Fire TV screensaver stays off during hitting sessions
@@ -152,6 +167,7 @@ export const FireTvReceiver: React.FC = () => {
           return capped;
         });
         setFrameIndex(Math.max(0, incomingClip.contactFrameIndex));
+        setSwingProgress(0.5);
         setPlaying(true);
       },
       onTransferProgress: (progress, direction) => {
@@ -181,17 +197,31 @@ export const FireTvReceiver: React.FC = () => {
   // Reset frame cursor when switching clips
   useEffect(() => {
     if (activeClip) {
-      setFrameIndex(Math.max(0, Math.min(totalFrames - 1, activeClip.contactFrameIndex)));
+      const contact = Math.max(0, Math.min(totalFrames - 1, activeClip.contactFrameIndex));
+      setFrameIndex(contact);
+      setSwingProgress(frameIndexToSwingProgress(contact, activeClip.contactFrameIndex, totalFrames));
     }
   }, [activeClip?.id, totalFrames]);
 
-  // Smooth slow-motion auto-loop
+  // Smooth 60fps slow-motion auto-loop synced with frameIndex
   useEffect(() => {
     if (!playing || !activeClip) return;
-    const timer = window.setInterval(() => {
-      setFrameIndex((prev) => (prev + 1 >= totalFrames ? 0 : prev + 1));
-    }, 150);
-    return () => window.clearInterval(timer);
+    let rafId = 0;
+    let lastMs = performance.now();
+    const durationMs = 4600;
+
+    const tick = (nowMs: number) => {
+      const dt = Math.min(80, Math.max(0, nowMs - lastMs));
+      lastMs = nowMs;
+      const nextP = (progressRef.current + dt / durationMs) % 1;
+      progressRef.current = nextP;
+      setSwingProgress(nextP);
+      setFrameIndex(swingProgressToFrameIndex(nextP, activeClip.contactFrameIndex, totalFrames));
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
   }, [playing, activeClip, totalFrames]);
 
   // Fire TV D-pad remote / keyboard support
@@ -473,14 +503,55 @@ export const FireTvReceiver: React.FC = () => {
         <div className="space-y-4">
           {activeClip ? (
             <>
-              <div className="rounded-2xl overflow-hidden border border-[#24303F] bg-[#0B0F14]">
-                <ReplayCanvas
-                  clip={activeClip}
-                  frameIndex={frameIndex}
-                  overlays={overlays}
-                  isHdmi
-                />
-              </div>
+              {viewMode === 'split' ? (
+                <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
+                  <div className="rounded-2xl overflow-hidden border border-[#24303F] bg-[#0B0F14]">
+                    <ReplayCanvas
+                      clip={activeClip}
+                      frameIndex={frameIndex}
+                      overlays={overlays}
+                      isHdmi
+                      swingProgress={
+                        activeClip.sourceType === 'camera' || activeClip.sourceType === 'video'
+                          ? undefined
+                          : swingProgress
+                      }
+                    />
+                  </div>
+                  <div className="rounded-2xl overflow-hidden border border-[#24303F] bg-[#080C12]">
+                    <SwingSim3D
+                      clip={activeClip}
+                      progress={swingProgress}
+                      showBatPath={overlays.showBatPath}
+                      showBallFlight={overlays.showLaunchVector}
+                      compact
+                    />
+                  </div>
+                </div>
+              ) : viewMode === '3d' ? (
+                <div className="rounded-2xl overflow-hidden border border-[#24303F] bg-[#080C12]">
+                  <SwingSim3D
+                    clip={activeClip}
+                    progress={swingProgress}
+                    showBatPath={overlays.showBatPath}
+                    showBallFlight={overlays.showLaunchVector}
+                  />
+                </div>
+              ) : (
+                <div className="rounded-2xl overflow-hidden border border-[#24303F] bg-[#0B0F14]">
+                  <ReplayCanvas
+                    clip={activeClip}
+                    frameIndex={frameIndex}
+                    overlays={overlays}
+                    isHdmi
+                    swingProgress={
+                      activeClip.sourceType === 'camera' || activeClip.sourceType === 'video'
+                        ? undefined
+                        : swingProgress
+                    }
+                  />
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center justify-between gap-3 px-1">
                 <div className="text-sm text-[#8FA1B3] font-mono-tabular">
@@ -488,7 +559,30 @@ export const FireTvReceiver: React.FC = () => {
                   {activeClip.frames.length > 0 ? ' · Real Frames' : ' · Telemetry Model'}
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex items-center gap-0.5 p-0.5 rounded-xl bg-[#131A22] border border-[#24303F]">
+                    {(
+                      [
+                        ['2d', '2D', Film],
+                        ['3d', '3D', Box],
+                        ['split', 'Split', Columns2],
+                      ] as const
+                    ).map(([mode, label, Icon]) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => setViewMode(mode)}
+                        className={`min-h-[36px] px-2.5 rounded-lg text-xs font-medium flex items-center gap-1 transition-colors ${
+                          viewMode === mode
+                            ? 'bg-amber-500 text-[#0B0F14] font-semibold'
+                            : 'text-[#8FA1B3] hover:text-[#F4F7FA]'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5" />
+                        {label}
+                      </button>
+                    ))}
+                  </div>
                   <button
                     type="button"
                     disabled={activeClipIndex <= 0}

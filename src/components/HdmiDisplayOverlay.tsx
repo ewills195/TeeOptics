@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { Maximize2, Minimize2, Monitor, Pause, Play, X } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Box, Columns2, Film, Maximize2, Minimize2, Monitor, Pause, Play, X } from 'lucide-react';
 import type {
   OverlaySettings,
   PlayerProfile,
@@ -7,6 +7,11 @@ import type {
   SwingClip,
 } from '../types/baseball';
 import { ReplayCanvas } from './ReplayCanvas';
+import { SwingSim3D } from './SwingSim3D';
+import {
+  frameIndexToSwingProgress,
+  swingProgressToFrameIndex,
+} from '../engine/swingKinematics';
 
 interface HdmiDisplayOverlayProps {
   profile: PlayerProfile;
@@ -16,6 +21,8 @@ interface HdmiDisplayOverlayProps {
   overlays: OverlaySettings;
   onClose: () => void;
 }
+
+type BroadcastViewMode = '2d' | '3d' | 'split';
 
 export const HdmiDisplayOverlay: React.FC<HdmiDisplayOverlayProps> = ({
   profile,
@@ -27,22 +34,46 @@ export const HdmiDisplayOverlay: React.FC<HdmiDisplayOverlayProps> = ({
 }) => {
   const totalFrames = clip ? (clip.frames.length > 0 ? clip.frames.length : 26) : 26;
   const [frameIndex, setFrameIndex] = useState(clip?.contactFrameIndex ?? 13);
+  const [swingProgress, setSwingProgress] = useState(0.5);
+  const [viewMode, setViewMode] = useState<BroadcastViewMode>('2d');
   const [playing, setPlaying] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [castNotice, setCastNotice] = useState<string | null>(null);
+  const progressRef = useRef(0.5);
+  progressRef.current = swingProgress;
+
+  const accentColor =
+    profile.accentColor ?? (profile.bats === 'LHH' ? '#10B981' : '#38BDF8');
+  const jerseyNumber =
+    profile.jerseyNumber ??
+    String(((profile.name.charCodeAt(0) + profile.name.length) % 88) + 2);
 
   useEffect(() => {
     if (clip) {
-      setFrameIndex(Math.max(0, Math.min(totalFrames - 1, clip.contactFrameIndex)));
+      const contact = Math.max(0, Math.min(totalFrames - 1, clip.contactFrameIndex));
+      setFrameIndex(contact);
+      setSwingProgress(frameIndexToSwingProgress(contact, clip.contactFrameIndex, totalFrames));
     }
   }, [clip?.id, totalFrames]);
 
   useEffect(() => {
     if (!playing || !clip) return;
-    const timer = window.setInterval(() => {
-      setFrameIndex((prev) => (prev + 1 >= totalFrames ? 0 : prev + 1));
-    }, 150);
-    return () => window.clearInterval(timer);
+    let rafId = 0;
+    let lastMs = performance.now();
+    const durationMs = 4600; // smooth ~0.27x auto-loop slow motion
+
+    const tick = (nowMs: number) => {
+      const dt = Math.min(80, Math.max(0, nowMs - lastMs));
+      lastMs = nowMs;
+      const nextP = (progressRef.current + dt / durationMs) % 1;
+      progressRef.current = nextP;
+      setSwingProgress(nextP);
+      setFrameIndex(swingProgressToFrameIndex(nextP, clip.contactFrameIndex, totalFrames));
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
   }, [playing, clip, totalFrames]);
 
   useEffect(() => {
@@ -164,26 +195,100 @@ export const HdmiDisplayOverlay: React.FC<HdmiDisplayOverlayProps> = ({
         <div className="space-y-4">
           {clip ? (
             <>
-              <div className="rounded-2xl overflow-hidden border border-[#24303F] bg-[#0B0F14]">
-                <ReplayCanvas
-                  clip={clip}
-                  frameIndex={frameIndex}
-                  overlays={overlays}
-                  isHdmi
-                />
-              </div>
-              <div className="flex items-center justify-between px-2">
-                <div className="text-sm text-[#8FA1B3] font-mono-tabular">
-                  Auto-Loop 0.25x Slow-Motion · Swing #{clip.swingNumber} · {clip.metrics.capturedFps} fps
+              {viewMode === 'split' ? (
+                <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
+                  <div className="rounded-2xl overflow-hidden border border-[#24303F] bg-[#0B0F14]">
+                    <ReplayCanvas
+                      clip={clip}
+                      frameIndex={frameIndex}
+                      overlays={overlays}
+                      isHdmi
+                      swingProgress={
+                        clip.sourceType === 'camera' || clip.sourceType === 'video'
+                          ? undefined
+                          : swingProgress
+                      }
+                      accentColor={accentColor}
+                      jerseyNumber={jerseyNumber}
+                    />
+                  </div>
+                  <div className="rounded-2xl overflow-hidden border border-[#24303F] bg-[#080C12]">
+                    <SwingSim3D
+                      clip={clip}
+                      progress={swingProgress}
+                      showBatPath={overlays.showBatPath}
+                      showBallFlight={overlays.showLaunchVector}
+                      accentColor={accentColor}
+                      jerseyNumber={jerseyNumber}
+                      compact
+                    />
+                  </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setPlaying((p) => !p)}
-                  className="min-h-[40px] px-3.5 rounded-lg bg-[#131A22] border border-[#24303F] text-xs font-medium text-[#F4F7FA] flex items-center gap-1.5 hover:bg-[#1A232E]"
-                >
-                  {playing ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                  {playing ? 'Pause Loop' : 'Resume Loop'}
-                </button>
+              ) : viewMode === '3d' ? (
+                <div className="rounded-2xl overflow-hidden border border-[#24303F] bg-[#080C12]">
+                  <SwingSim3D
+                    clip={clip}
+                    progress={swingProgress}
+                    showBatPath={overlays.showBatPath}
+                    showBallFlight={overlays.showLaunchVector}
+                    accentColor={accentColor}
+                    jerseyNumber={jerseyNumber}
+                  />
+                </div>
+              ) : (
+                <div className="rounded-2xl overflow-hidden border border-[#24303F] bg-[#0B0F14]">
+                  <ReplayCanvas
+                    clip={clip}
+                    frameIndex={frameIndex}
+                    overlays={overlays}
+                    isHdmi
+                    swingProgress={
+                      clip.sourceType === 'camera' || clip.sourceType === 'video'
+                        ? undefined
+                        : swingProgress
+                    }
+                    accentColor={accentColor}
+                    jerseyNumber={jerseyNumber}
+                  />
+                </div>
+              )}
+              <div className="flex flex-wrap items-center justify-between gap-2 px-2">
+                <div className="text-sm text-[#8FA1B3] font-mono-tabular">
+                  Auto-Loop Slow-Motion · Swing #{clip.swingNumber} · {clip.metrics.capturedFps} fps
+                </div>
+                <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-[#131A22] border border-[#24303F]">
+                    {(
+                      [
+                        ['2d', '2D', Film],
+                        ['3d', '3D', Box],
+                        ['split', 'Split', Columns2],
+                      ] as const
+                    ).map(([mode, label, Icon]) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => setViewMode(mode)}
+                        className={`min-h-[34px] px-2.5 rounded-md text-xs font-medium flex items-center gap-1 transition-colors ${
+                          viewMode === mode
+                            ? 'bg-amber-500 text-[#0B0F14] font-semibold'
+                            : 'text-[#8FA1B3] hover:text-[#F4F7FA]'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5" />
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPlaying((p) => !p)}
+                    className="min-h-[40px] px-3.5 rounded-lg bg-[#131A22] border border-[#24303F] text-xs font-medium text-[#F4F7FA] flex items-center gap-1.5 hover:bg-[#1A232E]"
+                  >
+                    {playing ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                    {playing ? 'Pause Loop' : 'Resume Loop'}
+                  </button>
+                </div>
               </div>
             </>
           ) : (

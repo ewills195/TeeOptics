@@ -1,7 +1,9 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Box,
   ChevronLeft,
   ChevronRight,
+  Columns2,
   Download,
   Eye,
   Film,
@@ -11,8 +13,15 @@ import {
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
-import type { OverlaySettings, SwingClip } from '../types/baseball';
+import type { OverlaySettings, PlayerProfile, SwingClip } from '../types/baseball';
 import { ReplayCanvas } from './ReplayCanvas';
+import { SwingSim3D } from './SwingSim3D';
+import {
+  frameIndexToSwingProgress,
+  getSwingPhase,
+  SWING_PHASES,
+  swingProgressToFrameIndex,
+} from '../engine/swingKinematics';
 
 interface ReplayAnalyzerProps {
   swings: SwingClip[];
@@ -22,9 +31,13 @@ interface ReplayAnalyzerProps {
   onUpdateOverlays: (next: OverlaySettings) => void;
   onOpenHdmi: () => void;
   hydratingClipId?: string | null;
+  activeProfile?: PlayerProfile;
 }
 
+type ReplayViewMode = '2d' | '3d' | 'split';
+
 const SPEED_OPTIONS = [0.05, 0.1, 0.25, 0.5, 1.0] as const;
+const SWING_PLAYBACK_DURATION_MS = 1250; // 1.0x full swing cycle duration
 
 export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
   swings,
@@ -34,6 +47,7 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
   onUpdateOverlays,
   onOpenHdmi,
   hydratingClipId = null,
+  activeProfile,
 }) => {
   const activeClip =
     swings.find((s) => s.id === selectedSwingId) ?? swings[swings.length - 1] ?? null;
@@ -45,12 +59,35 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
       : 26
     : 26;
   const [frameIndex, setFrameIndex] = useState<number>(activeClip?.contactFrameIndex ?? 13);
+  const [swingProgress, setSwingProgress] = useState<number>(0.5);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [speed, setSpeed] = useState<number>(0.25);
+  const [viewMode, setViewMode] = useState<ReplayViewMode>('split');
   const [showDebugFilmstrip, setShowDebugFilmstrip] = useState<boolean>(true);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const progressRef = useRef<number>(0.5);
+  progressRef.current = swingProgress;
 
-  // Reset to contact frame when selecting a different swing or when frames finish hydrating
+  const accentColor =
+    activeProfile?.accentColor ??
+    (activeClip?.handedness === 'LHH' ? '#10B981' : '#38BDF8');
+  const jerseyNumber = activeProfile
+    ? activeProfile.jerseyNumber ??
+      String(((activeProfile.name.charCodeAt(0) + activeProfile.name.length) % 88) + 2)
+    : '12';
+
+  const peakExitVelo = useMemo(
+    () => swings.reduce((max, s) => Math.max(max, s.metrics.exitVelocityMph), 0),
+    [swings],
+  );
+  const isPersonalRecord = Boolean(
+    activeClip &&
+      activeClip.metrics.exitVelocityMph > 0 &&
+      swings.length >= 2 &&
+      activeClip.metrics.exitVelocityMph >= peakExitVelo - 0.05,
+  );
+
+  // Reset to contact frame (progress = 0.50) when selecting a different swing or hydrating frames
   useEffect(() => {
     if (activeClip) {
       const clampedContact = Math.max(
@@ -58,20 +95,55 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
         Math.min(Math.max(1, totalFrames) - 1, activeClip.contactFrameIndex),
       );
       setFrameIndex(clampedContact);
+      setSwingProgress(
+        frameIndexToSwingProgress(clampedContact, activeClip.contactFrameIndex, totalFrames),
+      );
       setIsPlaying(false);
     }
   }, [activeClip?.id, totalFrames]);
 
-  // Accurate slow-motion playback timer scaled to the clip's captured FPS
+  // Smooth 60fps requestAnimationFrame playback loop synced with frameIndex
   useEffect(() => {
     if (!isPlaying || !activeClip) return;
-    const baseFps = Math.min(60, Math.max(20, activeClip.metrics.capturedFps * 0.5));
-    const intervalMs = Math.max(24, Math.round(1000 / (baseFps * speed)));
-    const timer = window.setInterval(() => {
-      setFrameIndex((prev) => (prev + 1 >= totalFrames ? 0 : prev + 1));
-    }, intervalMs);
-    return () => window.clearInterval(timer);
+    let rafId = 0;
+    let lastMs = performance.now();
+
+    const step = (nowMs: number) => {
+      const dt = Math.min(80, Math.max(0, nowMs - lastMs));
+      lastMs = nowMs;
+      const nextProgress =
+        (progressRef.current + (dt * speed) / SWING_PLAYBACK_DURATION_MS) % 1;
+      progressRef.current = nextProgress;
+      setSwingProgress(nextProgress);
+      setFrameIndex(
+        swingProgressToFrameIndex(nextProgress, activeClip.contactFrameIndex, totalFrames),
+      );
+      rafId = requestAnimationFrame(step);
+    };
+
+    rafId = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(rafId);
   }, [isPlaying, speed, totalFrames, activeClip]);
+
+  const jumpToFrame = (idx: number) => {
+    if (!activeClip) return;
+    const clamped = Math.max(0, Math.min(totalFrames - 1, idx));
+    setIsPlaying(false);
+    setFrameIndex(clamped);
+    setSwingProgress(
+      frameIndexToSwingProgress(clamped, activeClip.contactFrameIndex, totalFrames),
+    );
+  };
+
+  const jumpToProgress = (p: number) => {
+    if (!activeClip) return;
+    const clamped = Math.max(0, Math.min(1, p));
+    setIsPlaying(false);
+    setSwingProgress(clamped);
+    setFrameIndex(
+      swingProgressToFrameIndex(clamped, activeClip.contactFrameIndex, totalFrames),
+    );
+  };
 
   // Keyboard frame stepping (ArrowLeft / ArrowRight / Space)
   useEffect(() => {
@@ -86,11 +158,27 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
       if (e.key === 'ArrowRight') {
         e.preventDefault();
         setIsPlaying(false);
-        setFrameIndex((prev) => Math.min(totalFrames - 1, prev + 1));
+        setFrameIndex((prev) => {
+          const next = Math.min(totalFrames - 1, prev + 1);
+          if (activeClip) {
+            setSwingProgress(
+              frameIndexToSwingProgress(next, activeClip.contactFrameIndex, totalFrames),
+            );
+          }
+          return next;
+        });
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
         setIsPlaying(false);
-        setFrameIndex((prev) => Math.max(0, prev - 1));
+        setFrameIndex((prev) => {
+          const next = Math.max(0, prev - 1);
+          if (activeClip) {
+            setSwingProgress(
+              frameIndexToSwingProgress(next, activeClip.contactFrameIndex, totalFrames),
+            );
+          }
+          return next;
+        });
       } else if (e.key === ' ') {
         e.preventDefault();
         setIsPlaying((p) => !p);
@@ -98,7 +186,7 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [totalFrames]);
+  }, [totalFrames, activeClip]);
 
   const handleExportFrame = () => {
     const canvas = canvasRef.current;
@@ -123,12 +211,12 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
 
   const dtMs = Math.round(1000 / Math.max(30, activeClip.metrics.capturedFps));
   const safeFrameIndex = Math.max(0, Math.min(totalFrames - 1, frameIndex));
-  const relativeMs =
-    activeClip.frames[safeFrameIndex]?.telemetry.timestampMs ??
-    (safeFrameIndex - activeClip.contactFrameIndex) * dtMs;
-
   const isRealVideo =
     activeClip.sourceType === 'camera' || activeClip.sourceType === 'video';
+  const relativeMs = isRealVideo
+    ? (activeClip.frames[safeFrameIndex]?.telemetry.timestampMs ??
+      (safeFrameIndex - activeClip.contactFrameIndex) * dtMs)
+    : Math.round((swingProgress - 0.5) * 2 * activeClip.contactFrameIndex * dtMs);
   const hasRealFrames = activeClip.frames.some((f) => Boolean(f.dataUrl));
   const isHydrating = hydratingClipId === activeClip.id;
 
@@ -200,7 +288,7 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
           </button>
         </div>
 
-        {/* Source Provenance & Confidence Banner */}
+        {/* Source Provenance, Confidence & 2D/3D View Switcher */}
         <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-[#131A22] border border-[#24303F] text-xs">
           <div className="flex flex-wrap items-center gap-2">
             <span
@@ -227,22 +315,92 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
               </span>
             )}
           </div>
-          <span className="font-mono-tabular text-[#8FA1B3]">
-            {activeClip.metrics.capturedFps} fps · {totalFrames} frames
-            {isRealVideo && !hasRealFrames && isHydrating ? ' · loading…' : ''}
-          </span>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-[#0B0F14] border border-[#24303F]">
+              {(
+                [
+                  ['2d', '2D Replay', Film],
+                  ['3d', '3D Statcast', Box],
+                  ['split', 'Split', Columns2],
+                ] as const
+              ).map(([mode, label, Icon]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setViewMode(mode)}
+                  className={`min-h-[30px] px-2.5 py-1 rounded-md text-[11px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap ${
+                    viewMode === mode
+                      ? 'bg-amber-500 text-[#0B0F14] font-semibold'
+                      : 'text-[#8FA1B3] hover:text-[#F4F7FA]'
+                  }`}
+                >
+                  <Icon className="w-3 h-3" />
+                  {label}
+                </button>
+              ))}
+            </div>
+            <span className="hidden sm:inline font-mono-tabular text-[#8FA1B3]">
+              {activeClip.metrics.capturedFps} fps · {totalFrames}f
+              {isRealVideo && !hasRealFrames && isHydrating ? ' · loading…' : ''}
+            </span>
+          </div>
         </div>
 
-        {/* Canvas Stage */}
-        <div className="rounded-2xl overflow-hidden border border-[#24303F] bg-[#0B0F14]">
-          <ReplayCanvas
-            clip={activeClip}
-            frameIndex={safeFrameIndex}
-            overlays={overlays}
-            canvasRef={canvasRef}
-            hydratingFrames={isHydrating}
-          />
-        </div>
+        {/* Synchronized 2D / 3D / Split Stage */}
+        {viewMode === 'split' ? (
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
+            <div className="rounded-2xl overflow-hidden border border-[#24303F] bg-[#0B0F14]">
+              <ReplayCanvas
+                clip={activeClip}
+                frameIndex={safeFrameIndex}
+                overlays={overlays}
+                canvasRef={canvasRef}
+                hydratingFrames={isHydrating}
+                swingProgress={isRealVideo ? undefined : swingProgress}
+                accentColor={accentColor}
+                jerseyNumber={jerseyNumber}
+              />
+            </div>
+            <div className="rounded-2xl overflow-hidden border border-[#24303F] bg-[#080C12]">
+              <SwingSim3D
+                clip={activeClip}
+                progress={swingProgress}
+                showBatPath={overlays.showBatPath}
+                showBallFlight={overlays.showLaunchVector}
+                accentColor={accentColor}
+                jerseyNumber={jerseyNumber}
+                isPersonalRecord={isPersonalRecord}
+                compact
+              />
+            </div>
+          </div>
+        ) : viewMode === '3d' ? (
+          <div className="rounded-2xl overflow-hidden border border-[#24303F] bg-[#080C12]">
+            <SwingSim3D
+              clip={activeClip}
+              progress={swingProgress}
+              showBatPath={overlays.showBatPath}
+              showBallFlight={overlays.showLaunchVector}
+              accentColor={accentColor}
+              jerseyNumber={jerseyNumber}
+              isPersonalRecord={isPersonalRecord}
+            />
+          </div>
+        ) : (
+          <div className="rounded-2xl overflow-hidden border border-[#24303F] bg-[#0B0F14]">
+            <ReplayCanvas
+              clip={activeClip}
+              frameIndex={safeFrameIndex}
+              overlays={overlays}
+              canvasRef={canvasRef}
+              hydratingFrames={isHydrating}
+              swingProgress={isRealVideo ? undefined : swingProgress}
+              accentColor={accentColor}
+              jerseyNumber={jerseyNumber}
+            />
+          </div>
+        )}
 
         {/* Frame-by-Frame Transport & Scrubber */}
         <div className="p-4 rounded-2xl bg-[#131A22] border border-[#24303F] space-y-4">
@@ -250,13 +408,21 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
           <div className="space-y-2">
             <div className="flex items-center justify-between text-xs font-mono-tabular">
               <span className="text-[#8FA1B3]">
-                Frame {safeFrameIndex + 1} / {totalFrames}
+                Frame {safeFrameIndex + 1} / {totalFrames} ·{' '}
+                <span className="text-sky-300 font-semibold">
+                  {getSwingPhase(swingProgress).label}
+                </span>{' '}
+                ({Math.round(swingProgress * 100)}%)
               </span>
               <span
                 data-testid="replay-timestamp"
-                className={relativeMs === 0 ? 'text-amber-400 font-semibold' : 'text-[#F4F7FA]'}
+                className={
+                  Math.abs(swingProgress - 0.5) < 0.02 || relativeMs === 0
+                    ? 'text-amber-400 font-semibold'
+                    : 'text-[#F4F7FA]'
+                }
               >
-                {relativeMs === 0
+                {Math.abs(swingProgress - 0.5) < 0.02 || relativeMs === 0
                   ? 'CONTACT (t = 0 ms)'
                   : `${relativeMs > 0 ? '+' : ''}${relativeMs} ms from contact`}
               </span>
@@ -267,50 +433,37 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
                 type="range"
                 aria-label="Swing frame timeline scrubber"
                 min={0}
-                max={Math.max(0, totalFrames - 1)}
-                value={safeFrameIndex}
-                onChange={(e) => {
-                  setIsPlaying(false);
-                  setFrameIndex(Number(e.target.value));
-                }}
+                max={1000}
+                value={Math.round(swingProgress * 1000)}
+                onChange={(e) => jumpToProgress(Number(e.target.value) / 1000)}
                 className="w-full telemetry-slider"
               />
             </div>
 
-            {/* Key Phase Quick Jumps */}
-            <div className="flex items-center justify-between gap-2 text-xs">
-              <button
-                type="button"
-                onClick={() => {
-                  setIsPlaying(false);
-                  setFrameIndex(Math.max(0, activeClip.contactFrameIndex - 8));
-                }}
-                className="text-[#8FA1B3] hover:text-[#F4F7FA] transition-colors"
-              >
-                Jump: Load
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setIsPlaying(false);
-                  setFrameIndex(
-                    Math.max(0, Math.min(totalFrames - 1, activeClip.contactFrameIndex)),
-                  );
-                }}
-                className="font-semibold text-amber-400 hover:text-amber-300 transition-colors"
-              >
-                Jump: Contact (t=0)
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setIsPlaying(false);
-                  setFrameIndex(Math.min(totalFrames - 1, activeClip.contactFrameIndex + 5));
-                }}
-                className="text-[#8FA1B3] hover:text-[#F4F7FA] transition-colors"
-              >
-                Jump: Launch
-              </button>
+            {/* Interactive 6-Phase Kinematic Chain Bar */}
+            <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5 pt-1">
+              {SWING_PHASES.map((phase) => {
+                const isActive = getSwingPhase(swingProgress).id === phase.id;
+                const isContact = phase.id === 'contact';
+                return (
+                  <button
+                    key={phase.id}
+                    type="button"
+                    onClick={() => jumpToProgress(phase.sampleT)}
+                    className={`min-h-[34px] px-2 py-1 rounded-lg border text-[11px] font-medium transition-colors whitespace-nowrap ${
+                      isActive
+                        ? isContact
+                          ? 'bg-amber-500 text-[#0B0F14] border-amber-400 font-bold'
+                          : 'bg-sky-500/20 text-sky-200 border-sky-400/70 font-semibold'
+                        : isContact
+                          ? 'bg-[#0B0F14] text-amber-400 border-amber-500/35 hover:bg-amber-500/10'
+                          : 'bg-[#0B0F14] text-[#8FA1B3] border-[#24303F] hover:text-[#F4F7FA] hover:border-[#334358]'
+                    }`}
+                  >
+                    {phase.label}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -320,10 +473,7 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
               <button
                 type="button"
                 aria-label="Previous frame"
-                onClick={() => {
-                  setIsPlaying(false);
-                  setFrameIndex((prev) => Math.max(0, prev - 1));
-                }}
+                onClick={() => jumpToFrame(safeFrameIndex - 1)}
                 className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-[#1A232E] border border-[#24303F] text-[#F4F7FA] hover:bg-[#24303F] flex items-center justify-center gap-1 text-xs font-medium"
               >
                 <ChevronLeft className="w-4 h-4" />
@@ -343,10 +493,7 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
               <button
                 type="button"
                 aria-label="Next frame"
-                onClick={() => {
-                  setIsPlaying(false);
-                  setFrameIndex((prev) => Math.min(totalFrames - 1, prev + 1));
-                }}
+                onClick={() => jumpToFrame(safeFrameIndex + 1)}
                 className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-[#1A232E] border border-[#24303F] text-[#F4F7FA] hover:bg-[#24303F] flex items-center justify-center gap-1 text-xs font-medium"
               >
                 +1f
@@ -375,7 +522,8 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
             <button
               type="button"
               onClick={handleExportFrame}
-              className="min-h-[44px] px-3.5 rounded-xl bg-[#1A232E] border border-[#24303F] text-xs font-medium text-[#F4F7FA] hover:bg-[#24303F] flex items-center gap-1.5 whitespace-nowrap"
+              disabled={viewMode === '3d'}
+              className="min-h-[44px] px-3.5 rounded-xl bg-[#1A232E] border border-[#24303F] text-xs font-medium text-[#F4F7FA] hover:bg-[#24303F] disabled:opacity-40 flex items-center gap-1.5 whitespace-nowrap"
             >
               <Download className="w-4 h-4" />
               Save Frame

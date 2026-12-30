@@ -1245,6 +1245,161 @@ export function estimateCarryDistanceFt(
   return Math.max(0, Math.round(x * METERS_TO_FEET));
 }
 
+export interface BallFlightPoint {
+  t: number;
+  x: number;
+  y: number;
+  z: number;
+  speedMps: number;
+}
+
+/**
+ * Integrates 3D baseball trajectory with 4th-order Runge-Kutta (RK4) using quadratic
+ * aerodynamic drag and backspin Magnus lift (matching estimateCarryDistanceFt constants).
+ * Forward direction is +X, vertical is +Y, lateral spray is +Z.
+ */
+export function simulateBallFlightRK4(params: {
+  exitVelocityMph: number;
+  launchAngleDeg: number;
+  sprayAngleDeg?: number;
+  startHeightM?: number;
+  maxDurationSec?: number;
+  dt?: number;
+}): BallFlightPoint[] {
+  const {
+    exitVelocityMph,
+    launchAngleDeg,
+    sprayAngleDeg = 0,
+    startHeightM = 0.88,
+    maxDurationSec = 3.5,
+    dt = 0.01,
+  } = params;
+
+  const groundRadiusM = REGULATION_BASEBALL_DIAMETER_M / 2;
+  if (exitVelocityMph <= 5) {
+    return [{ t: 0, x: 0, y: Math.max(groundRadiusM, startHeightM), z: 0, speedMps: 0 }];
+  }
+
+  const v0 = exitVelocityMph * MPH_TO_MPS;
+  const laRad = (launchAngleDeg * Math.PI) / 180;
+  const sprayRad = (sprayAngleDeg * Math.PI) / 180;
+  const horizSpeed = v0 * Math.cos(laRad);
+
+  let x = 0;
+  let y = Math.max(groundRadiusM, startHeightM);
+  let z = 0;
+  let vx = horizSpeed * Math.cos(sprayRad);
+  let vy = v0 * Math.sin(laRad);
+  let vz = horizSpeed * Math.sin(sprayRad);
+
+  const aeroBase = 0.01792;
+  const cd = 0.34;
+  const g = 9.81;
+
+  const backspinRpm =
+    launchAngleDeg < 5
+      ? -300
+      : Math.min(
+          2900,
+          900 + Math.max(0, launchAngleDeg - 5) * 48 + Math.max(0, exitVelocityMph - 70) * 14,
+        );
+  let omega = (backspinRpm * 2 * Math.PI) / 60;
+
+  // Backspin axis perpendicular to horizontal launch direction (in XZ plane)
+  const ux = Math.cos(sprayRad);
+  const uz = Math.sin(sprayRad);
+
+  const computeAccel = (
+    cvx: number,
+    cvy: number,
+    cvz: number,
+    curOmega: number,
+  ): [number, number, number] => {
+    const v = Math.hypot(cvx, cvy, cvz);
+    if (v < 0.1) return [0, -g, 0];
+
+    const vHoriz = cvx * ux + cvz * uz;
+    const spinParam = (groundRadiusM * Math.abs(curOmega)) / v;
+    const clMag = spinParam > 0.001 ? Math.min(0.32, 1 / (2.32 + 0.4 / spinParam)) : 0;
+    const cl = curOmega >= 0 ? clMag : -clMag;
+
+    const dragAccel = aeroBase * cd * v;
+    const liftAccel = aeroBase * cl * v;
+
+    const ax = -dragAccel * cvx - liftAccel * cvy * ux;
+    const ay = -g - dragAccel * cvy + liftAccel * vHoriz;
+    const az = -dragAccel * cvz - liftAccel * cvy * uz;
+    return [ax, ay, az];
+  };
+
+  const points: BallFlightPoint[] = [
+    { t: 0, x, y, z, speedMps: Math.hypot(vx, vy, vz) },
+  ];
+
+  const safeDt = Math.max(0.002, Math.min(0.05, dt));
+  const maxSteps = Math.ceil(maxDurationSec / safeDt);
+  let t = 0;
+
+  for (let step = 0; step < maxSteps; step++) {
+    const [a1x, a1y, a1z] = computeAccel(vx, vy, vz, omega);
+    const k1 = [vx, vy, vz, a1x, a1y, a1z] as const;
+
+    const vx2 = vx + 0.5 * safeDt * k1[3];
+    const vy2 = vy + 0.5 * safeDt * k1[4];
+    const vz2 = vz + 0.5 * safeDt * k1[5];
+    const omega2 = omega * (1 - 0.015 * safeDt);
+    const [a2x, a2y, a2z] = computeAccel(vx2, vy2, vz2, omega2);
+    const k2 = [vx2, vy2, vz2, a2x, a2y, a2z] as const;
+
+    const vx3 = vx + 0.5 * safeDt * k2[3];
+    const vy3 = vy + 0.5 * safeDt * k2[4];
+    const vz3 = vz + 0.5 * safeDt * k2[5];
+    const [a3x, a3y, a3z] = computeAccel(vx3, vy3, vz3, omega2);
+    const k3 = [vx3, vy3, vz3, a3x, a3y, a3z] as const;
+
+    const vx4 = vx + safeDt * k3[3];
+    const vy4 = vy + safeDt * k3[4];
+    const vz4 = vz + safeDt * k3[5];
+    const omega4 = omega * (1 - 0.03 * safeDt);
+    const [a4x, a4y, a4z] = computeAccel(vx4, vy4, vz4, omega4);
+    const k4 = [vx4, vy4, vz4, a4x, a4y, a4z] as const;
+
+    const nx = x + (safeDt / 6) * (k1[0] + 2 * k2[0] + 2 * k3[0] + k4[0]);
+    const ny = y + (safeDt / 6) * (k1[1] + 2 * k2[1] + 2 * k3[1] + k4[1]);
+    const nz = z + (safeDt / 6) * (k1[2] + 2 * k2[2] + 2 * k3[2] + k4[2]);
+    const nvx = vx + (safeDt / 6) * (k1[3] + 2 * k2[3] + 2 * k3[3] + k4[3]);
+    const nvy = vy + (safeDt / 6) * (k1[4] + 2 * k2[4] + 2 * k3[4] + k4[4]);
+    const nvz = vz + (safeDt / 6) * (k1[5] + 2 * k2[5] + 2 * k3[5] + k4[5]);
+
+    t += safeDt;
+    omega = omega4;
+
+    if (ny <= groundRadiusM) {
+      const frac = y > groundRadiusM ? (y - groundRadiusM) / Math.max(1e-6, y - ny) : 0;
+      points.push({
+        t: t - safeDt + safeDt * frac,
+        x: x + (nx - x) * frac,
+        y: groundRadiusM,
+        z: z + (nz - z) * frac,
+        speedMps: Math.hypot(vx + (nvx - vx) * frac, vy + (nvy - vy) * frac, vz + (nvz - vz) * frac),
+      });
+      break;
+    }
+
+    x = nx;
+    y = ny;
+    z = nz;
+    vx = nvx;
+    vy = nvy;
+    vz = nvz;
+    points.push({ t, x, y, z, speedMps: Math.hypot(vx, vy, vz) });
+
+    if (Math.hypot(vx, vy, vz) < 0.5) break;
+  }
+
+  return points;
+}
+
 /**
  * Off a stationary tee (v_pitch = 0), ideal collision efficiency (1 + q) yields
  * Smash Factor = EV / Bat Speed around 1.18 - 1.24 for sweet-spot contact.

@@ -218,6 +218,8 @@ export interface PlayerProfile {
   ageGroup: 'Youth (10-12U)' | 'High School' | 'Collegiate' | 'Adult / Pro';
   batSpec: string; // e.g. '33" / 30 oz BBCOR'
   heightLabel: string; // e.g. `5'11"`
+  accentColor?: string;
+  jerseyNumber?: string;
   createdAtIso: string;
 }
 

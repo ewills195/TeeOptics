@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import type { BallStreakDetection, OverlaySettings, SwingClip } from '../types/baseball';
 import { renderCageFrameAtState } from '../engine/syntheticCage';
+import { frameIndexToSwingProgress } from '../engine/swingKinematics';
 
 interface ReplayCanvasProps {
   clip: SwingClip;
@@ -10,6 +11,9 @@ interface ReplayCanvasProps {
   canvasRef?: React.RefObject<HTMLCanvasElement | null>;
   isHdmi?: boolean;
   hydratingFrames?: boolean;
+  swingProgress?: number;
+  accentColor?: string;
+  jerseyNumber?: string;
 }
 
 export const ReplayCanvas: React.FC<ReplayCanvasProps> = ({
@@ -20,6 +24,9 @@ export const ReplayCanvas: React.FC<ReplayCanvasProps> = ({
   canvasRef,
   isHdmi = false,
   hydratingFrames = false,
+  swingProgress,
+  accentColor,
+  jerseyNumber,
 }) => {
   const internalRef = useRef<HTMLCanvasElement | null>(null);
   const activeRef = canvasRef ?? internalRef;
@@ -372,8 +379,17 @@ export const ReplayCanvas: React.FC<ReplayCanvasProps> = ({
     }
 
     // 3. Simulator / historical model reconstruction path
-    const progress = 0.2 + (safeIdx / Math.max(1, totalFrames - 1)) * 0.68;
+    const progress =
+      swingProgress !== undefined
+        ? Math.max(0, Math.min(1, swingProgress))
+        : frameIndexToSwingProgress(safeIdx, clip.contactFrameIndex, totalFrames);
     const dtMs = Math.round(1000 / Math.max(30, clip.metrics.capturedFps));
+    const simAction =
+      clip.metrics.launchAngleDeg >= 25
+        ? 'swing_fly_ball'
+        : clip.metrics.launchAngleDeg < 10
+          ? 'swing_ground_ball'
+          : 'swing_line_drive';
     const tel = renderCageFrameAtState(
       ctx,
       width,
@@ -388,7 +404,7 @@ export const ReplayCanvas: React.FC<ReplayCanvasProps> = ({
         ballDiameterM: 0.0735,
       },
       {
-        action: 'swing_line_drive',
+        action: simAction,
         progress,
         ballOnTee: true,
         preset: {
@@ -398,14 +414,21 @@ export const ReplayCanvas: React.FC<ReplayCanvasProps> = ({
           attackAngleDeg: clip.metrics.attackAngleDeg,
         },
         idlePhase: 0,
+        accentColor,
+        jerseyNumber,
       },
     );
-    drawAllOverlays(tel.barrelTip, tel.ballPos, (safeIdx - clip.contactFrameIndex) * dtMs, null);
+    drawAllOverlays(
+      tel.barrelTip,
+      tel.ballPos,
+      Math.round((progress - 0.5) * 2 * clip.contactFrameIndex * dtMs),
+      null,
+    );
 
     return () => {
       cancelled = true;
     };
-  }, [clip, frameIndex, overlays, activeRef, isHdmi, hydratingFrames]);
+  }, [clip, frameIndex, overlays, activeRef, isHdmi, hydratingFrames, swingProgress, accentColor, jerseyNumber]);
 
   return (
     <canvas

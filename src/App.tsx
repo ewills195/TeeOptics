@@ -676,6 +676,7 @@ function PhoneApp() {
             onUpdateOverlays={setOverlays}
             onOpenHdmi={() => setHdmiOpen(true)}
             hydratingClipId={hydratingClipId}
+            activeProfile={activeProfile}
           />
         )}
 

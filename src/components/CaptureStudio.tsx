@@ -44,6 +44,7 @@ import {
 import {
   BattingCageSimulator,
   generatePlayableSwingClip,
+  getSwingPresetsForAgeGroup,
   type SimActionType,
 } from '../engine/syntheticCage';
 import {
@@ -220,6 +221,24 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
   const scanAbortRef = useRef<AbortController | null>(null);
 
   const simulatorRef = useRef<BattingCageSimulator>(new BattingCageSimulator());
+  useEffect(() => {
+    const derivedAccent =
+      activeProfile.accentColor ?? (activeProfile.bats === 'LHH' ? '#10B981' : '#38BDF8');
+    const derivedNumber =
+      activeProfile.jerseyNumber ??
+      String(((activeProfile.name.charCodeAt(0) + activeProfile.name.length) % 88) + 2);
+    simulatorRef.current.setPlayerContext({
+      ageGroup: activeProfile.ageGroup,
+      accentColor: derivedAccent,
+      jerseyNumber: derivedNumber,
+    });
+  }, [
+    activeProfile.ageGroup,
+    activeProfile.accentColor,
+    activeProfile.jerseyNumber,
+    activeProfile.bats,
+    activeProfile.name,
+  ]);
   const classifierRef = useRef<TeeActivityClassifier>(new TeeActivityClassifier(2800));
   const visionClientRef = useRef<VisionWorkerClient | null>(null);
   if (!visionClientRef.current) {
@@ -1098,12 +1117,15 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
 
             if (decision.acceptedSwing) {
               const action = simulatorRef.current.getAction();
-              const basePreset =
+              const pCtx = simulatorRef.current.getPlayerContext();
+              const agePresets = getSwingPresetsForAgeGroup(pCtx.ageGroup);
+              const presetKey =
                 action === 'swing_fly_ball'
-                  ? { bat: 72.8, ev: 88.6, la: 29.8, atk: 15.8 }
+                  ? 'swing_fly_ball'
                   : action === 'swing_ground_ball'
-                    ? { bat: 70.4, ev: 81.9, la: 4.1, atk: -2.9 }
-                    : { bat: 74.6, ev: 91.5, la: 16.8, atk: 10.6 };
+                    ? 'swing_ground_ball'
+                    : 'swing_line_drive';
+              const basePreset = agePresets[presetKey];
 
               const jitter = ((swingsCountRef.current * 17) % 9) - 4;
               const clip = generatePlayableSwingClip({
@@ -1112,10 +1134,15 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
                 timestampIso: new Date().toISOString(),
                 config: cfg,
                 handedness: cfg.handedness,
-                targetBatSpeedMph: Math.round((basePreset.bat + jitter * 0.35) * 10) / 10,
-                targetExitVeloMph: Math.round((basePreset.ev + jitter * 0.55) * 10) / 10,
-                launchAngleDeg: Math.round((basePreset.la + jitter * 0.45) * 10) / 10,
-                attackAngleDeg: Math.round((basePreset.atk + jitter * 0.25) * 10) / 10,
+                targetBatSpeedMph:
+                  Math.round((basePreset.targetBatSpeedMph + jitter * 0.35) * 10) / 10,
+                targetExitVeloMph:
+                  Math.round((basePreset.targetExitVeloMph + jitter * 0.55) * 10) / 10,
+                launchAngleDeg: Math.round((basePreset.launchAngleDeg + jitter * 0.45) * 10) / 10,
+                attackAngleDeg: Math.round((basePreset.attackAngleDeg + jitter * 0.25) * 10) / 10,
+                accentColor: pCtx.accentColor,
+                jerseyNumber: pCtx.jerseyNumber,
+                ageGroup: pCtx.ageGroup,
               });
               onSwingCapturedRef.current(clip, activityEvent);
             } else {
