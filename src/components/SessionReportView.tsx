@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
-import { CheckCircle2, Download, Plus, TrendingDown, TrendingUp } from 'lucide-react';
-import type { HittingSession, PlayerProfile } from '../types/baseball';
+import { CheckCircle2, Download, Plus, TrendingDown, TrendingUp, Trophy } from 'lucide-react';
+import type { DerbyStanding, HittingSession, PlayerProfile } from '../types/baseball';
 import { computeSessionSummary, exportSessionToCsv } from '../engine/analytics';
 
 interface SessionReportViewProps {
@@ -11,6 +11,9 @@ interface SessionReportViewProps {
   onCompleteSession: () => void;
   onStartNewSession: () => void;
   onInspectSwing: (clipId: string) => void;
+  profiles?: PlayerProfile[];
+  onReassignSwing?: (clipId: string, targetProfileId: string) => void;
+  derbyStandings?: DerbyStanding[];
 }
 
 export const SessionReportView: React.FC<SessionReportViewProps> = ({
@@ -21,6 +24,9 @@ export const SessionReportView: React.FC<SessionReportViewProps> = ({
   onCompleteSession,
   onStartNewSession,
   onInspectSwing,
+  profiles = [],
+  onReassignSwing,
+  derbyStandings = [],
 }) => {
   const [hoveredSwingIdx, setHoveredSwingIdx] = useState<number | null>(null);
   const summary = useMemo(() => computeSessionSummary(session.swings), [session.swings]);
@@ -49,7 +55,15 @@ export const SessionReportView: React.FC<SessionReportViewProps> = ({
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 pb-5 border-b border-[#24303F]">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2 text-xs text-[#8FA1B3]">
-            <span>{profile.name}</span>
+            <span className="inline-flex items-center gap-1.5 font-semibold text-[#F4F7FA]">
+              <span
+                className="w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-mono-tabular font-bold text-[#0B0F14]"
+                style={{ backgroundColor: profile.accentColor }}
+              >
+                #{profile.jerseyNumber}
+              </span>
+              {profile.name}
+            </span>
             <span aria-hidden="true">·</span>
             <span>{dateStr}</span>
             <span aria-hidden="true">·</span>
@@ -118,6 +132,46 @@ export const SessionReportView: React.FC<SessionReportViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Optional Derby Leaderboard Summary */}
+      {derbyStandings.length > 0 && (
+        <section className="p-5 rounded-2xl bg-[#131A22] border border-amber-500/40 space-y-3">
+          <div className="flex items-center gap-2 text-sm font-semibold text-amber-300">
+            <Trophy className="w-4 h-4" />
+            <span>Home Run / Barrel Derby Standings</span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            {derbyStandings.map((entry, idx) => (
+              <div
+                key={entry.profileId}
+                className="flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-[#0B0F14] border border-[#24303F]"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="text-xs font-mono-tabular text-[#8FA1B3]">#{idx + 1}</span>
+                  <span
+                    className="w-7 h-7 rounded-full flex items-center justify-center text-[11px] font-mono-tabular font-bold text-[#0B0F14] shrink-0"
+                    style={{ backgroundColor: entry.accentColor }}
+                  >
+                    #{entry.jerseyNumber}
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold text-[#F4F7FA] truncate">{entry.name}</div>
+                    <div className="text-[11px] font-mono-tabular text-[#8FA1B3]">
+                      {entry.ageDivision} · {entry.swingsTaken}/{entry.swingsLimit} · {entry.barrels} barrels
+                    </div>
+                  </div>
+                </div>
+                <div className="text-right font-mono-tabular">
+                  <div className="text-lg font-display font-bold text-amber-400">
+                    {entry.points.toFixed(0)}
+                  </div>
+                  <div className="text-[10px] text-[#8FA1B3]">{entry.maxExitVeloMph.toFixed(1)} mph</div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {summary.swingCount === 0 ? (
         <div className="p-10 rounded-2xl bg-[#131A22] border border-[#24303F] text-center space-y-2">
@@ -528,6 +582,9 @@ export const SessionReportView: React.FC<SessionReportViewProps> = ({
                     <th className="py-3 px-4 font-medium">Smash</th>
                     <th className="py-3 px-4 font-medium">Est. Carry</th>
                     <th className="py-3 px-4 font-medium">Result</th>
+                    {profiles.length > 1 && onReassignSwing && (
+                      <th className="py-3 px-4 font-medium">Move</th>
+                    )}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#24303F]/70 font-mono-tabular">
@@ -566,6 +623,29 @@ export const SessionReportView: React.FC<SessionReportViewProps> = ({
                       >
                         {clip.metrics.battedBallType}
                       </td>
+                      {profiles.length > 1 && onReassignSwing && (
+                        <td
+                          className="py-2 px-4 font-sans"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <select
+                            aria-label={`Reassign swing #${clip.swingNumber} to another hitter`}
+                            value={session.profileId}
+                            onChange={(e) => {
+                              if (e.target.value !== session.profileId) {
+                                onReassignSwing(clip.id, e.target.value);
+                              }
+                            }}
+                            className="min-h-[34px] px-2 rounded-lg bg-[#0B0F14] border border-[#24303F] text-xs text-[#F4F7FA]"
+                          >
+                            {profiles.map((p) => (
+                              <option key={p.id} value={p.id}>
+                                #{p.jerseyNumber} {p.nickname?.trim() || p.name.split(/\s+/)[0]}
+                              </option>
+                            ))}
+                          </select>
+                        </td>
+                      )}
                     </tr>
                   ))}
                 </tbody>

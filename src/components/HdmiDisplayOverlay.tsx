@@ -6,6 +6,7 @@ import type {
   SessionSummary,
   SwingClip,
 } from '../types/baseball';
+import { formatBatSpec } from '../engine/analytics';
 import { ReplayCanvas } from './ReplayCanvas';
 import { SwingSim3D } from './SwingSim3D';
 import {
@@ -151,8 +152,16 @@ export const HdmiDisplayOverlay: React.FC<HdmiDisplayOverlayProps> = ({
           <span className="font-display text-2xl font-bold tracking-wide text-[#F4F7FA] whitespace-nowrap">
             TeeOptics HDMI
           </span>
-          <span className="text-sm text-[#8FA1B3] truncate">
-            {profile.name} · {profile.bats} · {profile.batSpec}
+          <span className="inline-flex items-center gap-2 text-sm text-[#CBD5E1] truncate">
+            <span
+              className="w-7 h-7 rounded-full flex items-center justify-center text-[11px] font-mono-tabular font-bold text-[#0B0F14] shrink-0"
+              style={{ backgroundColor: profile.accentColor }}
+            >
+              #{profile.jerseyNumber}
+            </span>
+            <span className="truncate">
+              {profile.name} · {profile.bats} · {formatBatSpec(profile)}
+            </span>
           </span>
         </div>
 

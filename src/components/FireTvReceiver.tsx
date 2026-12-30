@@ -30,6 +30,7 @@ import {
   generatePairingCode,
   TvSyncSession,
 } from '../engine/tvSync';
+import { getBallPhysicsPreset } from '../engine/physics';
 import { ReplayCanvas } from './ReplayCanvas';
 import { SwingSim3D } from './SwingSim3D';
 import {
@@ -434,11 +435,43 @@ export const FireTvReceiver: React.FC = () => {
           <span className="font-display text-2xl font-bold tracking-wide text-[#F4F7FA] whitespace-nowrap">
             TeeOptics TV
           </span>
-          <span className="text-sm text-[#CBD5E1] truncate">
-            {sessionSnapshot
-              ? `${sessionSnapshot.profileLabel} · ${sessionSnapshot.bats} · ${sessionSnapshot.teeLocation} Tee`
-              : 'Paired — ready for live session'}
-          </span>
+          {sessionSnapshot ? (
+            <div className="flex items-center gap-2.5 min-w-0">
+              {sessionSnapshot.accentColor && (
+                <span
+                  className="w-9 h-9 rounded-full flex items-center justify-center text-xs font-mono-tabular font-bold text-[#0B0F14] shrink-0 ring-2 ring-white/20"
+                  style={{ backgroundColor: sessionSnapshot.accentColor }}
+                >
+                  #{sessionSnapshot.jerseyNumber ?? '?'}
+                </span>
+              )}
+              <div className="min-w-0">
+                <div className="text-base font-bold text-[#F4F7FA] truncate leading-tight">
+                  {sessionSnapshot.profileLabel}
+                  <span className="text-[#8FA1B3] font-normal text-sm ml-2">
+                    {sessionSnapshot.bats}
+                    {sessionSnapshot.ageDivision ? ` · ${sessionSnapshot.ageDivision}` : ''}
+                    {sessionSnapshot.ballType
+                      ? ` · ${getBallPhysicsPreset(sessionSnapshot.ballType).shortLabel}`
+                      : ''}
+                  </span>
+                </div>
+                <div className="text-xs font-mono-tabular text-[#8FA1B3] truncate">
+                  {sessionSnapshot.teeLocation} Tee
+                  {sessionSnapshot.personalRecords && sessionSnapshot.personalRecords.maxExitVelo > 0
+                    ? ` · PR ${sessionSnapshot.personalRecords.maxExitVelo.toFixed(1)} mph`
+                    : ''}
+                  {sessionSnapshot.personalRecords && sessionSnapshot.personalRecords.bestBarrelStreak > 0
+                    ? ` · Best Streak ${sessionSnapshot.personalRecords.bestBarrelStreak}`
+                    : ''}
+                </div>
+              </div>
+            </div>
+          ) : (
+            <span className="text-sm text-[#CBD5E1] truncate">
+              Paired — ready for live session
+            </span>
+          )}
           <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-xs font-mono-tabular text-emerald-300 whitespace-nowrap">
             <Lock className="w-3 h-3" />
             {transportLabel}
@@ -464,6 +497,31 @@ export const FireTvReceiver: React.FC = () => {
           </button>
         </div>
       </header>
+
+      {/* Live Auto-Rotate / Derby UP NEXT Banner */}
+      {sessionSnapshot?.upNextBanner &&
+        sessionSnapshot.upNextBanner.expiresAtMs > Date.now() && (
+          <div
+            data-testid="tv-up-next-banner"
+            className="px-6 py-4 border-b border-white/15 flex flex-wrap items-center justify-center gap-4 text-center"
+            style={{
+              backgroundColor: `${sessionSnapshot.upNextBanner.nextAccentColor}26`,
+            }}
+          >
+            <span
+              className="w-11 h-11 rounded-full flex items-center justify-center text-sm font-mono-tabular font-bold text-[#0B0F14] shrink-0"
+              style={{ backgroundColor: sessionSnapshot.upNextBanner.nextAccentColor }}
+            >
+              #{sessionSnapshot.upNextBanner.nextJerseyNumber}
+            </span>
+            <span className="font-display text-3xl sm:text-4xl font-bold tracking-wide text-[#F4F7FA]">
+              UP NEXT: {sessionSnapshot.upNextBanner.nextPlayerName}
+            </span>
+            <span className="text-sm font-mono-tabular text-[#CBD5E1] px-3 py-1 rounded-full bg-[#0B0F14]/70 border border-white/15">
+              {sessionSnapshot.upNextBanner.swingsPerTurn} swings
+            </span>
+          </div>
+        )}
 
       {/* Live Phone Status Ribbon */}
       <div className="px-6 py-2.5 bg-[#0C1118] border-b border-[#1E293B] flex flex-wrap items-center justify-between gap-3">
@@ -717,6 +775,52 @@ export const FireTvReceiver: React.FC = () => {
               )}
             </div>
           )}
+
+          {/* Derby Leaderboard */}
+          {sessionSnapshot?.cageMode === 'derby' &&
+            sessionSnapshot.derbyLeaderboard &&
+            sessionSnapshot.derbyLeaderboard.length > 0 && (
+              <div
+                data-testid="tv-derby-leaderboard"
+                className="p-4 rounded-2xl bg-[#131A22] border border-amber-500/40 space-y-2.5"
+              >
+                <div className="flex items-center justify-between text-xs font-mono-tabular text-amber-300">
+                  <span>HOME RUN / BARREL DERBY</span>
+                  <span>PTS</span>
+                </div>
+                <div className="space-y-1.5">
+                  {sessionSnapshot.derbyLeaderboard.map((entry, idx) => (
+                    <div
+                      key={entry.profileId}
+                      className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#0B0F14] border border-[#24303F]"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="text-xs font-mono-tabular text-[#8FA1B3] w-4">
+                          {idx + 1}.
+                        </span>
+                        <span
+                          className="w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-mono-tabular font-bold text-[#0B0F14] shrink-0"
+                          style={{ backgroundColor: entry.accentColor }}
+                        >
+                          #{entry.jerseyNumber}
+                        </span>
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-[#F4F7FA] truncate">
+                            {entry.name}
+                          </div>
+                          <div className="text-[11px] font-mono-tabular text-[#8FA1B3]">
+                            {entry.swingsTaken}/{entry.swingsLimit} · {entry.barrels} barrels · {entry.maxExitVeloMph.toFixed(1)} mph
+                          </div>
+                        </div>
+                      </div>
+                      <span className="text-lg font-display font-bold font-mono-tabular text-amber-400">
+                        {entry.points.toFixed(0)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
           {/* Velocity Trend Sparkline */}
           {recentExitVelos.length >= 2 && (

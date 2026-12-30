@@ -1,8 +1,13 @@
 import type {
+  AgeDivision,
   BattedBallType,
+  DerbyStanding,
   HittingSession,
+  PersonalRecords,
+  PlayerProfile,
   SessionSummary,
   SwingClip,
+  TargetLaunchAngleRange,
 } from '../types/baseball';
 
 export interface ProfileProgressPoint {
@@ -352,6 +357,221 @@ export function exportSessionToCsv(session: HittingSession, playerName: string):
     s.metrics.isSweetSpot ? 'Yes' : 'No',
     s.metrics.capturedFps,
   ]);
+  return [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+}
+
+export const AGE_DIVISION_BENCHMARKS: Record<
+  AgeDivision,
+  { targetEvMph: number; targetDistFt: number }
+> = {
+  '6U': { targetEvMph: 38, targetDistFt: 110 },
+  '8U': { targetEvMph: 48, targetDistFt: 150 },
+  '10U': { targetEvMph: 58, targetDistFt: 195 },
+  '12U': { targetEvMph: 68, targetDistFt: 245 },
+  '14U+': { targetEvMph: 82, targetDistFt: 310 },
+};
+
+export function formatBatSpec(
+  profile: Pick<PlayerProfile, 'batSpec' | 'batSpecLabel'>,
+): string {
+  if (profile.batSpec && profile.batSpec.lengthIn > 0 && profile.batSpec.weightOz > 0) {
+    return `${profile.batSpec.lengthIn}" / ${profile.batSpec.weightOz} oz`;
+  }
+  return profile.batSpecLabel?.trim() || '—';
+}
+
+export function isBarrelSwing(
+  swing: SwingClip,
+  targetLaunchAngle?: TargetLaunchAngleRange,
+): boolean {
+  const m = swing.metrics;
+  if (m.exitVelocityMph <= 0) return false;
+  if (m.isSweetSpot) return true;
+  if (targetLaunchAngle) {
+    return (
+      m.launchAngleDeg >= targetLaunchAngle.min &&
+      m.launchAngleDeg <= targetLaunchAngle.max &&
+      m.smashFactor >= 1.15
+    );
+  }
+  return false;
+}
+
+export function computePersonalRecords(
+  swings: SwingClip[],
+  targetLaunchAngle?: TargetLaunchAngleRange,
+): PersonalRecords {
+  if (swings.length === 0) {
+    return {
+      maxExitVelo: 0,
+      maxBatSpeed: 0,
+      maxDistance: 0,
+      bestBarrelStreak: 0,
+    };
+  }
+
+  const ordered = swings
+    .slice()
+    .sort((a, b) => a.timestampIso.localeCompare(b.timestampIso));
+
+  let maxExitVelo = 0;
+  let maxBatSpeed = 0;
+  let maxDistance = 0;
+  let currentStreak = 0;
+  let bestBarrelStreak = 0;
+
+  for (const s of ordered) {
+    const m = s.metrics;
+    if (m.exitVelocityMph > maxExitVelo) maxExitVelo = m.exitVelocityMph;
+    if (m.batSpeedMph > maxBatSpeed) maxBatSpeed = m.batSpeedMph;
+    if (m.estimatedDistanceFt > maxDistance) maxDistance = m.estimatedDistanceFt;
+
+    if (isBarrelSwing(s, targetLaunchAngle)) {
+      currentStreak += 1;
+      if (currentStreak > bestBarrelStreak) bestBarrelStreak = currentStreak;
+    } else {
+      currentStreak = 0;
+    }
+  }
+
+  return {
+    maxExitVelo: round1(maxExitVelo),
+    maxBatSpeed: round1(maxBatSpeed),
+    maxDistance: Math.round(maxDistance),
+    bestBarrelStreak,
+  };
+}
+
+export function recomputeAllProfileRecords(
+  profiles: PlayerProfile[],
+  sessions: HittingSession[],
+): PlayerProfile[] {
+  return profiles.map((profile) => {
+    const swings = sessions
+      .filter((s) => s.profileId === profile.id)
+      .flatMap((s) => s.swings);
+    return {
+      ...profile,
+      personalRecords: computePersonalRecords(swings, profile.targetLaunchAngle),
+    };
+  });
+}
+
+export function computeDerbyStandings(params: {
+  profiles: PlayerProfile[];
+  swingsByProfile: Record<string, SwingClip[]>;
+  swingsLimit: number;
+  scoring: 'age_fair' | 'raw';
+}): DerbyStanding[] {
+  const { profiles, swingsByProfile, swingsLimit, scoring } = params;
+
+  const standings: DerbyStanding[] = profiles.map((profile) => {
+    const swings = (swingsByProfile[profile.id] ?? []).slice(0, Math.max(1, swingsLimit));
+    const benchmark = AGE_DIVISION_BENCHMARKS[profile.ageDivision] ?? AGE_DIVISION_BENCHMARKS['12U'];
+
+    let barrels = 0;
+    let maxExitVeloMph = 0;
+    let maxDistanceFt = 0;
+    let points = 0;
+
+    for (const s of swings) {
+      const m = s.metrics;
+      if (m.exitVelocityMph > maxExitVeloMph) maxExitVeloMph = m.exitVelocityMph;
+      if (m.estimatedDistanceFt > maxDistanceFt) maxDistanceFt = m.estimatedDistanceFt;
+      const barrel = isBarrelSwing(s, profile.targetLaunchAngle);
+      if (barrel) barrels += 1;
+
+      if (m.exitVelocityMph <= 0) continue;
+
+      if (scoring === 'age_fair') {
+        const evRatio = m.exitVelocityMph / Math.max(1, benchmark.targetEvMph);
+        const distRatio = m.estimatedDistanceFt / Math.max(1, benchmark.targetDistFt);
+        const swingPts =
+          Math.round((evRatio * 40 + distRatio * 35) * 10) / 10 + (barrel ? 25 : 0);
+        points += swingPts;
+      } else {
+        const swingPts =
+          Math.round((m.exitVelocityMph * 0.6 + m.estimatedDistanceFt * 0.25) * 10) / 10 +
+          (barrel ? 25 : 0);
+        points += swingPts;
+      }
+    }
+
+    return {
+      profileId: profile.id,
+      name: profile.nickname?.trim() || profile.name,
+      jerseyNumber: profile.jerseyNumber,
+      accentColor: profile.accentColor,
+      ageDivision: profile.ageDivision,
+      swingsTaken: swings.length,
+      swingsLimit,
+      barrels,
+      maxExitVeloMph: round1(maxExitVeloMph),
+      maxDistanceFt: Math.round(maxDistanceFt),
+      points: round1(points),
+    };
+  });
+
+  return standings.sort((a, b) => {
+    if (b.points !== a.points) return b.points - a.points;
+    if (b.maxExitVeloMph !== a.maxExitVeloMph) return b.maxExitVeloMph - a.maxExitVeloMph;
+    return b.barrels - a.barrels;
+  });
+}
+
+export function exportProfileSwingsToCsv(
+  profile: PlayerProfile,
+  sessions: HittingSession[],
+): string {
+  const headers = [
+    'Player',
+    'Jersey #',
+    'Division',
+    'Ball Type',
+    'Session',
+    'Tee Location',
+    'Swing #',
+    'Timestamp',
+    'Bat Speed (mph)',
+    'Exit Velocity (mph)',
+    'Launch Angle (deg)',
+    'Attack Angle (deg)',
+    'Smash Factor',
+    'Est Distance (ft)',
+    'Batted Ball Type',
+    'Sweet Spot',
+    'Capture FPS',
+  ];
+
+  const rows: (string | number)[][] = [];
+  const profileSessions = sessions
+    .filter((s) => s.profileId === profile.id)
+    .sort((a, b) => a.startedAtIso.localeCompare(b.startedAtIso));
+
+  for (const session of profileSessions) {
+    for (const s of session.swings) {
+      rows.push([
+        `"${profile.name.replace(/"/g, '""')}"`,
+        `"${profile.jerseyNumber.replace(/"/g, '""')}"`,
+        `"${profile.ageDivision}"`,
+        `"${s.ballType ?? profile.ballType}"`,
+        `"${session.label.replace(/"/g, '""')}"`,
+        `"${session.teeLocation}"`,
+        s.swingNumber,
+        s.timestampIso,
+        s.metrics.batSpeedMph,
+        s.metrics.exitVelocityMph,
+        s.metrics.launchAngleDeg,
+        s.metrics.attackAngleDeg,
+        s.metrics.smashFactor,
+        s.metrics.estimatedDistanceFt,
+        `"${s.metrics.battedBallType}"`,
+        s.metrics.isSweetSpot ? 'Yes' : 'No',
+        s.metrics.capturedFps,
+      ]);
+    }
+  }
+
   return [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
 }
 
