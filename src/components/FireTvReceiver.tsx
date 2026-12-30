@@ -25,6 +25,7 @@ import {
   generatePairingCode,
   TvSyncSession,
 } from '../engine/tvSync';
+import { getBallPhysicsPreset } from '../engine/physics';
 import {
   frameIndexToSwingProgress,
   swingProgressToFrameIndex,
@@ -536,76 +537,145 @@ export const FireTvReceiver: React.FC = () => {
         clips.length >= 2),
   );
 
+  const showUpNext =
+    sessionSnapshot?.upNextBanner &&
+    sessionSnapshot.upNextBanner.expiresAtMs > Date.now();
+  const ballShort = sessionSnapshot?.ballType
+    ? getBallPhysicsPreset(sessionSnapshot.ballType).shortLabel
+    : null;
+  const displayProfileName = ballShort ? `${profileName} · ${ballShort}` : profileName;
+
   return (
-    <BroadcastScoreboard
-      brandTitle="TeeOptics TV"
-      profileName={profileName}
-      bats={bats}
-      teeLocation={sessionSnapshot?.teeLocation ?? liveStatus?.teeLocation ?? 'Middle'}
-      accentColor={accentColor}
-      jerseyNumber={jerseyNumber}
-      sessionSwingCount={sessionSnapshot?.sessionSwingCount ?? clips.length}
-      rotationLabel={sessionSnapshot?.rotationLabel}
-      derbyMode={sessionSnapshot?.derbyMode}
-      isPersonalRecord={isPersonalRecord}
-      liveStatus={liveStatus}
-      clip={activeClip}
-      frameIndex={frameIndex}
-      swingProgress={swingProgress}
-      overlays={overlays}
-      viewMode={viewMode}
-      playing={playing}
-      avgExitVeloMph={summary?.avgExitVeloMph}
-      peakExitVeloMph={summary?.peakExitVeloMph}
-      transferProgress={transferProgress}
-      latencyMs={diagnostics.lastLatencyMs}
-      transportLabel={transportLabel}
-      onChangeViewMode={setViewMode}
-      onTogglePlay={() => setPlaying((p) => !p)}
-      headerActions={
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void toggleFullscreen()}
-            className="min-h-[42px] px-3 rounded-xl bg-[#131A22] border border-[#24303F] text-xs font-medium text-[#CBD5E1] hover:bg-[#1A232E] flex items-center gap-1.5"
+    <div className="min-h-dvh bg-[#070A0E] text-[#F4F7FA] flex flex-col">
+      {showUpNext && sessionSnapshot?.upNextBanner && (
+        <div
+          data-testid="tv-up-next-banner"
+          className="px-6 py-4 border-b border-white/15 flex flex-wrap items-center justify-center gap-4 text-center"
+          style={{
+            backgroundColor: `${sessionSnapshot.upNextBanner.nextAccentColor}26`,
+          }}
+        >
+          <span
+            className="w-11 h-11 rounded-full flex items-center justify-center text-sm font-mono-tabular font-bold text-[#0B0F14] shrink-0"
+            style={{ backgroundColor: sessionSnapshot.upNextBanner.nextAccentColor }}
           >
-            {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-            <span className="hidden sm:inline">{isFullscreen ? 'Windowed' : 'Fullscreen'}</span>
-          </button>
-          <button
-            type="button"
-            onClick={handleDisconnectAndWipe}
-            className="min-h-[42px] px-3 rounded-xl bg-rose-500/15 border border-rose-500/40 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 flex items-center gap-1.5"
-          >
-            <Trash2 className="w-4 h-4" />
-            <span className="hidden sm:inline">Disconnect</span>
-          </button>
+            #{sessionSnapshot.upNextBanner.nextJerseyNumber}
+          </span>
+          <span className="font-display text-3xl sm:text-4xl font-bold tracking-wide text-[#F4F7FA]">
+            UP NEXT: {sessionSnapshot.upNextBanner.nextPlayerName}
+          </span>
+          <span className="text-sm font-mono-tabular text-[#CBD5E1] px-3 py-1 rounded-full bg-[#0B0F14]/70 border border-white/15">
+            {sessionSnapshot.upNextBanner.swingsPerTurn} swings
+          </span>
         </div>
-      }
-      stageFooterRight={
-        clips.length > 1 ? (
-          <div className="flex items-center gap-1.5">
+      )}
+
+      {sessionSnapshot?.cageMode === 'derby' &&
+        sessionSnapshot.derbyLeaderboard &&
+        sessionSnapshot.derbyLeaderboard.length > 0 && (
+          <div
+            data-testid="tv-derby-leaderboard"
+            className="px-6 py-2.5 bg-[#0C1118] border-b border-amber-500/35 flex flex-wrap items-center justify-between gap-3"
+          >
+            <span className="text-xs font-mono-tabular font-bold text-amber-300 tracking-wider">
+              HOME RUN / BARREL DERBY
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              {sessionSnapshot.derbyLeaderboard.map((entry, idx) => (
+                <div
+                  key={entry.profileId}
+                  className="flex items-center gap-2 px-3 py-1 rounded-full bg-[#131A22] border border-[#24303F] text-xs"
+                >
+                  <span className="font-mono-tabular text-[#8FA1B3]">{idx + 1}.</span>
+                  <span
+                    className="w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-mono-tabular font-bold text-[#0B0F14]"
+                    style={{ backgroundColor: entry.accentColor }}
+                  >
+                    #{entry.jerseyNumber}
+                  </span>
+                  <span className="font-semibold text-[#F4F7FA]">{entry.name}</span>
+                  <span className="font-mono-tabular text-amber-400 font-bold">
+                    {entry.points.toFixed(0)} pt
+                  </span>
+                  <span className="font-mono-tabular text-[#8FA1B3]">
+                    ({entry.swingsTaken}/{entry.swingsLimit})
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+      <BroadcastScoreboard
+        brandTitle="TeeOptics TV"
+        profileName={displayProfileName}
+        bats={bats}
+        teeLocation={sessionSnapshot?.teeLocation ?? liveStatus?.teeLocation ?? 'Middle'}
+        accentColor={accentColor}
+        jerseyNumber={jerseyNumber}
+        sessionSwingCount={sessionSnapshot?.sessionSwingCount ?? clips.length}
+        rotationLabel={sessionSnapshot?.rotationLabel}
+        derbyMode={sessionSnapshot?.derbyMode || sessionSnapshot?.cageMode === 'derby'}
+        isPersonalRecord={isPersonalRecord}
+        liveStatus={liveStatus}
+        clip={activeClip}
+        frameIndex={frameIndex}
+        swingProgress={swingProgress}
+        overlays={overlays}
+        viewMode={viewMode}
+        playing={playing}
+        avgExitVeloMph={summary?.avgExitVeloMph}
+        peakExitVeloMph={summary?.peakExitVeloMph}
+        transferProgress={transferProgress}
+        latencyMs={diagnostics.lastLatencyMs}
+        transportLabel={transportLabel}
+        onChangeViewMode={setViewMode}
+        onTogglePlay={() => setPlaying((p) => !p)}
+        headerActions={
+          <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={activeClipIndex <= 0}
-              onClick={() => setActiveClipIndex((i) => Math.max(0, i - 1))}
-              className="min-h-[38px] px-2.5 rounded-xl bg-[#131A22] border border-[#24303F] text-xs font-medium text-[#F4F7FA] disabled:opacity-40 flex items-center gap-1"
+              onClick={() => void toggleFullscreen()}
+              className="min-h-[42px] px-3 rounded-xl bg-[#131A22] border border-[#24303F] text-xs font-medium text-[#CBD5E1] hover:bg-[#1A232E] flex items-center gap-1.5"
             >
-              <ChevronLeft className="w-4 h-4" />
-              Prev
+              {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+              <span className="hidden sm:inline">{isFullscreen ? 'Windowed' : 'Fullscreen'}</span>
             </button>
             <button
               type="button"
-              disabled={activeClipIndex >= clips.length - 1}
-              onClick={() => setActiveClipIndex((i) => Math.min(clips.length - 1, i + 1))}
-              className="min-h-[38px] px-2.5 rounded-xl bg-[#131A22] border border-[#24303F] text-xs font-medium text-[#F4F7FA] disabled:opacity-40 flex items-center gap-1"
+              onClick={handleDisconnectAndWipe}
+              className="min-h-[42px] px-3 rounded-xl bg-rose-500/15 border border-rose-500/40 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 flex items-center gap-1.5"
             >
-              Next
-              <ChevronRight className="w-4 h-4" />
+              <Trash2 className="w-4 h-4" />
+              <span className="hidden sm:inline">Disconnect</span>
             </button>
           </div>
-        ) : undefined
-      }
-    />
+        }
+        stageFooterRight={
+          clips.length > 1 ? (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={activeClipIndex <= 0}
+                onClick={() => setActiveClipIndex((i) => Math.max(0, i - 1))}
+                className="min-h-[38px] px-2.5 rounded-xl bg-[#131A22] border border-[#24303F] text-xs font-medium text-[#F4F7FA] disabled:opacity-40 flex items-center gap-1"
+              >
+                <ChevronLeft className="w-4 h-4" />
+                Prev
+              </button>
+              <button
+                type="button"
+                disabled={activeClipIndex >= clips.length - 1}
+                onClick={() => setActiveClipIndex((i) => Math.min(clips.length - 1, i + 1))}
+                className="min-h-[38px] px-2.5 rounded-xl bg-[#131A22] border border-[#24303F] text-xs font-medium text-[#F4F7FA] disabled:opacity-40 flex items-center gap-1"
+              >
+                Next
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
+          ) : undefined
+        }
+      />
+    </div>
   );
 };

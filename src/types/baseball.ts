@@ -1,5 +1,63 @@
 export type Handedness = 'RHH' | 'LHH';
 
+export type ProfileHandedness = 'R' | 'L' | 'S';
+
+export type BallType = 'baseball' | 'softball_11' | 'softball_12';
+
+export type AgeDivision = '6U' | '8U' | '10U' | '12U' | '14U+';
+
+export interface BatSpec {
+  lengthIn: number;
+  weightOz: number;
+}
+
+export interface TargetLaunchAngleRange {
+  min: number;
+  max: number;
+}
+
+export interface PersonalRecords {
+  maxExitVelo: number;
+  maxBatSpeed: number;
+  maxDistance: number;
+  bestBarrelStreak: number;
+}
+
+export type CageSessionMode = 'free_hit' | 'auto_rotate' | 'derby';
+
+export interface CageModeConfig {
+  mode: CageSessionMode;
+  participantIds: string[];
+  swingsPerTurn: number;
+  audioCalloutEnabled: boolean;
+  derbyScoring: 'age_fair' | 'raw';
+}
+
+export interface UpNextBannerPayload {
+  nextProfileId: string;
+  nextPlayerName: string;
+  nextJerseyNumber: string;
+  nextAccentColor: string;
+  previousPlayerName?: string;
+  swingsCompleted: number;
+  swingsPerTurn: number;
+  expiresAtMs: number;
+}
+
+export interface DerbyStanding {
+  profileId: string;
+  name: string;
+  jerseyNumber: string;
+  accentColor: string;
+  ageDivision: AgeDivision;
+  swingsTaken: number;
+  swingsLimit: number;
+  barrels: number;
+  maxExitVeloMph: number;
+  maxDistanceFt: number;
+  points: number;
+}
+
 export type CameraSourceMode = 'camera' | 'simulator' | 'video';
 
 export type ActivityClassification =
@@ -52,12 +110,16 @@ export interface CalibrationConfig {
   fps: number;
   /** Whether ball exits to the right (+x) or left (-x) in the camera view */
   launchDirection: 'right' | 'left';
-  /** Ball diameter in meters (regulation baseball = 0.0735m / 2.90 in, 11" softball = 0.0889m, 12" softball = 0.097m) */
+  /** Ball type preset synced from active player profile */
+  ballType?: BallType;
+  /** Ball diameter in meters (baseball = 0.0737m, 11" softball = 0.0889m, 12" softball = 0.0965m) */
   ballDiameterM: number;
   /** Color profile for ball segmentation ('white' baseball, 'yellow' optic-yellow softball/cage ball, or 'auto') */
   ballColorMode?: BallColorMode;
   /** Optional ball mass in kg (inferred from ballDiameterM when omitted) */
   ballMassKg?: number;
+  /** Optional aerodynamic drag coefficient Cd */
+  dragCoefficient?: number;
   /** Optional normalized X boundary (0..1) of the hitting net to suppress net ripple and rebounds */
   netBoundaryX?: number;
   /** Canonical calibrated reference width in pixels (default 640) */
@@ -169,6 +231,10 @@ export interface SwingClip {
   storedFrameCount?: number;
   /** User-starred favorite swing preserved from rolling video clip pruning */
   isFavorite?: boolean;
+  /** Owning player profile id for reassignment and derby tracking */
+  profileId?: string;
+  /** Ball type used when this swing was recorded */
+  ballType?: BallType;
   notes?: string;
 }
 
@@ -216,12 +282,21 @@ export interface HittingSession {
 export interface PlayerProfile {
   id: string;
   name: string;
+  nickname?: string;
+  jerseyNumber: string;
+  accentColor: string;
+  handedness: ProfileHandedness;
+  /** Active batting side kept synced for legacy & optical compatibility */
   bats: Handedness;
-  ageGroup: 'Youth (10-12U)' | 'High School' | 'Collegiate' | 'Adult / Pro';
-  batSpec: string; // e.g. '33" / 30 oz BBCOR'
-  heightLabel: string; // e.g. `5'11"`
-  accentColor?: string;
-  jerseyNumber?: string;
+  ballType: BallType;
+  ageDivision: AgeDivision;
+  /** Optional legacy age group label */
+  ageGroup?: 'Youth (10-12U)' | 'High School' | 'Collegiate' | 'Adult / Pro';
+  batSpec?: BatSpec;
+  batSpecLabel?: string;
+  heightLabel?: string;
+  targetLaunchAngle: TargetLaunchAngleRange;
+  personalRecords: PersonalRecords;
   createdAtIso: string;
 }
 
@@ -346,6 +421,13 @@ export interface TvSessionSnapshotPayload {
   isPersonalRecord?: boolean;
   rotationLabel?: string;
   derbyMode?: boolean;
+  activeProfileId?: string;
+  ballType?: BallType;
+  ageDivision?: AgeDivision;
+  personalRecords?: PersonalRecords;
+  cageMode?: CageSessionMode;
+  upNextBanner?: UpNextBannerPayload | null;
+  derbyLeaderboard?: DerbyStanding[];
 }
 
 export interface TvSyncDiagnostics {

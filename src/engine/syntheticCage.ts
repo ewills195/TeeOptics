@@ -1,4 +1,5 @@
 import type {
+  BallType,
   CalibrationConfig,
   CapturedFrame,
   Handedness,
@@ -10,6 +11,7 @@ import {
   buildSwingMetrics,
   classifyBattedBall,
   estimateCarryDistanceFt,
+  getBallPhysicsPreset,
   MPH_TO_MPS,
 } from './physics';
 import {
@@ -19,6 +21,12 @@ import {
   type KinematicsAction,
   type Vec3,
 } from './swingKinematics';
+
+export interface BatterVisualOptions {
+  accentColor?: string;
+  jerseyNumber?: string;
+  ballType?: BallType;
+}
 
 export type SimActionType =
   | 'idle'
@@ -260,6 +268,7 @@ export class BattingCageSimulator {
     height: number,
     config: CalibrationConfig,
     nowMs: number,
+    visualOptions?: BatterVisualOptions,
   ): SimSceneTelemetry {
     const elapsed = Math.max(0, nowMs - this.actionStartMs);
     let progress = Math.min(1, elapsed / Math.max(1, this.actionDurationMs));
@@ -283,7 +292,7 @@ export class BattingCageSimulator {
       accentColor: this.playerContext.accentColor,
       jerseyNumber: this.playerContext.jerseyNumber,
       ageGroup: this.playerContext.ageGroup,
-    });
+    }, visualOptions);
   }
 }
 
@@ -302,6 +311,7 @@ export function renderCageFrameAtState(
     jerseyNumber?: string;
     ageGroup?: PlayerProfile['ageGroup'];
   },
+  visualOptions?: BatterVisualOptions,
 ): SimSceneTelemetry {
   const dir = config.launchDirection === 'right' ? 1 : -1;
   const teeX = config.teePoint.x * width;
@@ -959,13 +969,34 @@ export function renderCageFrameAtState(
     item.draw();
   }
 
-  // 3. Render Baseball on top (bright white + crisp red seams + motion streak when launched)
+  // 3. Render Ball on top (size & color match baseball vs 11"/12" optic-yellow softball)
+  const effectiveBallType: BallType =
+    visualOptions?.ballType ??
+    config.ballType ??
+    (config.ballDiameterM >= 0.093
+      ? 'softball_12'
+      : config.ballDiameterM >= 0.083
+        ? 'softball_11'
+        : 'baseball');
+  const isYellowBall =
+    config.ballColorMode === 'yellow' ||
+    effectiveBallType === 'softball_11' ||
+    effectiveBallType === 'softball_12';
+  const ballRadius =
+    effectiveBallType === 'softball_12'
+      ? 8.6
+      : effectiveBallType === 'softball_11'
+        ? 7.8
+        : 6.5;
+
   if (drawBall) {
     if (!teeBallPresent && ballExitSpeedMph > 40) {
       const launchRad = (state.preset.launchAngleDeg * Math.PI) / 180;
       const streakLen = Math.min(28, (ballExitSpeedMph / config.fps) * 14);
-      ctx.strokeStyle = 'rgba(244, 247, 250, 0.35)';
-      ctx.lineWidth = 10;
+      ctx.strokeStyle = isYellowBall
+        ? 'rgba(239, 254, 22, 0.35)'
+        : 'rgba(244, 247, 250, 0.35)';
+      ctx.lineWidth = ballRadius * 1.5;
       ctx.lineCap = 'round';
       ctx.beginPath();
       ctx.moveTo(ballX, ballY);
@@ -976,19 +1007,21 @@ export function renderCageFrameAtState(
       ctx.stroke();
     }
 
-    ctx.fillStyle = '#F8FAFC';
+    ctx.fillStyle = isYellowBall ? '#EFFE16' : '#F8FAFC';
     ctx.beginPath();
-    ctx.arc(ballX, ballY, 6.5, 0, Math.PI * 2);
+    ctx.arc(ballX, ballY, ballRadius, 0, Math.PI * 2);
     ctx.fill();
 
     // Red seams
+    const seamOffset = ballRadius * 0.38;
+    const seamRadius = ballRadius * 0.58;
     ctx.strokeStyle = '#EF4444';
     ctx.lineWidth = 1.3;
     ctx.beginPath();
-    ctx.arc(ballX - 2.5, ballY, 3.8, -0.7, 0.7);
+    ctx.arc(ballX - seamOffset, ballY, seamRadius, -0.7, 0.7);
     ctx.stroke();
     ctx.beginPath();
-    ctx.arc(ballX + 2.5, ballY, 3.8, Math.PI - 0.7, Math.PI + 0.7);
+    ctx.arc(ballX + seamOffset, ballY, seamRadius, Math.PI - 0.7, Math.PI + 0.7);
     ctx.stroke();
   }
 
@@ -1026,6 +1059,8 @@ export function generatePlayableSwingClip(params: {
   accentColor?: string;
   jerseyNumber?: string;
   ageGroup?: PlayerProfile['ageGroup'];
+  visualOptions?: BatterVisualOptions;
+  profileId?: string;
 }): SwingClip {
   const frameCount = params.frameCount ?? 26;
   const contactIdx = Math.floor(frameCount * 0.5);
@@ -1072,7 +1107,7 @@ export function generatePlayableSwingClip(params: {
         accentColor: params.accentColor,
         jerseyNumber: params.jerseyNumber,
         ageGroup: params.ageGroup,
-      });
+      }, params.visualOptions);
     }
 
     const barrelTip = tel?.barrelTip ?? null;
@@ -1100,6 +1135,9 @@ export function generatePlayableSwingClip(params: {
     });
   }
 
+  const ballPreset = getBallPhysicsPreset(params.visualOptions?.ballType ?? params.config.ballType);
+
+  // Build exact physics metrics consistent with the rendered clip
   const computed = buildSwingMetrics({
     barrelPoints:
       barrelTrail.length >= 2
@@ -1120,6 +1158,9 @@ export function generatePlayableSwingClip(params: {
     launchDirection: params.config.launchDirection,
     frameWidthPx: 640,
     frameHeightPx: 360,
+    ballDiameterM: params.config.ballDiameterM ?? ballPreset.diameterM,
+    ballMassKg: params.config.ballMassKg ?? ballPreset.massKg,
+    dragCoefficient: params.config.dragCoefficient ?? ballPreset.dragCoefficient,
   });
 
   const smash = Math.round((params.targetExitVeloMph / params.targetBatSpeedMph) * 100) / 100;
@@ -1130,7 +1171,11 @@ export function generatePlayableSwingClip(params: {
     launchAngleDeg: params.launchAngleDeg,
     attackAngleDeg: params.attackAngleDeg,
     smashFactor: smash,
-    estimatedDistanceFt: estimateCarryDistanceFt(params.targetExitVeloMph, params.launchAngleDeg),
+    estimatedDistanceFt: estimateCarryDistanceFt(params.targetExitVeloMph, params.launchAngleDeg, {
+      ballDiameterM: params.config.ballDiameterM ?? ballPreset.diameterM,
+      ballMassKg: params.config.ballMassKg ?? ballPreset.massKg,
+      dragCoefficient: params.config.dragCoefficient ?? ballPreset.dragCoefficient,
+    }),
     battedBallType: classifyBattedBall(params.launchAngleDeg),
     isSweetSpot: params.launchAngleDeg >= 8 && params.launchAngleDeg <= 32 && smash >= 1.15,
     measurementConfidence: 'high' as const,
@@ -1150,5 +1195,7 @@ export function generatePlayableSwingClip(params: {
     ballTrail,
     sourceType: 'simulator',
     storedFrameCount: frames.length,
+    profileId: params.profileId,
+    ballType: params.visualOptions?.ballType ?? params.config.ballType ?? 'baseball',
   };
 }

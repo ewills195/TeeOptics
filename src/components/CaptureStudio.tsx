@@ -14,6 +14,7 @@ import type {
   ActivityEvent,
   AutoRotateInterval,
   BallStreakDetection,
+  CageSessionMode,
   CalibrationConfig,
   CalibrationPreset,
   CameraDeviceOption,
@@ -23,12 +24,15 @@ import type {
   CameraViewTransform,
   CaptureSessionSettings,
   ClipStorageStats,
+  DerbyStanding,
+  Handedness,
   OverlaySettings,
   PlayerProfile,
   Point2D,
   SlowMoRateOverride,
   SwingClip,
   TvLiveStatusPayload,
+  UpNextBannerPayload,
   VideoProbeMetadata,
 } from '../types/baseball';
 import { TeeActivityClassifier } from '../engine/activityClassifier';
@@ -69,6 +73,14 @@ import { CalibrationWizardModal } from './CalibrationWizardModal';
 import { CameraHealthStrip } from './CameraHealthStrip';
 import { CameraDirectorPanel } from './CameraDirectorPanel';
 
+export interface PostSwingToastData {
+  clipId: string;
+  profileId: string;
+  swingNumber: number;
+  exitVelo: number;
+  launchAngle: number;
+}
+
 interface CaptureStudioProps {
   activeProfile: PlayerProfile;
   profiles: PlayerProfile[];
@@ -90,6 +102,8 @@ interface CaptureStudioProps {
   onCommitDiscardClip: (clipId: string) => void;
   onRestoreSwing: (clip: SwingClip, sessionId: string) => void;
   onReassignLastSwing: () => { swingNumber: number; targetProfileName: string } | null;
+  onReassignSwing?: (clipId: string, targetProfileId: string) => void;
+  onSwitchSideToggle?: (side: Handedness) => void;
   onToggleFavoriteSwing: (clipId: string) => void;
   onSwitchProfile: (profileId: string) => void;
   onSelectSwingForReplay: (clipId: string) => void;
@@ -102,6 +116,11 @@ interface CaptureStudioProps {
   onOpenTvPair?: () => void;
   shortcutsDisabled?: boolean;
   disableEmbedded3D?: boolean;
+  upNextBanner?: UpNextBannerPayload | null;
+  cageMode?: CageSessionMode;
+  derbyStandings?: DerbyStanding[];
+  recentToastClip?: PostSwingToastData | null;
+  onDismissToast?: () => void;
 }
 
 interface LiveRingFrame {
@@ -150,6 +169,8 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
   onCommitDiscardClip,
   onRestoreSwing,
   onReassignLastSwing,
+  onReassignSwing,
+  onSwitchSideToggle,
   onToggleFavoriteSwing,
   onSwitchProfile,
   onSelectSwingForReplay,
@@ -162,6 +183,11 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
   onOpenTvPair,
   shortcutsDisabled = false,
   disableEmbedded3D = false,
+  upNextBanner = null,
+  cageMode = 'free_hit',
+  derbyStandings = [],
+  recentToastClip = null,
+  onDismissToast,
 }) => {
   const [sourceMode, setSourceMode] = useState<CameraSourceMode>('simulator');
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -300,6 +326,8 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
   onSwingFinalizedRef.current = session.onSwingFinalized;
 
   // Refs for latest props/state inside frame callbacks so loops never tear down
+  const activeProfileRef = useRef(activeProfile);
+  activeProfileRef.current = activeProfile;
   const calibrationRef = useRef(calibration);
   calibrationRef.current = calibration;
   const captureSettingsRef = useRef(captureSettings);
@@ -894,6 +922,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
               cameraRollDeg: tiltDegRef.current ?? cfg.cameraRollDeg,
               ballDiameterM: cfg.ballDiameterM,
               ballMassKg: cfg.ballMassKg,
+              dragCoefficient: cfg.dragCoefficient,
             });
 
             const frames = ring.map((f, idx) => ({
@@ -931,6 +960,8 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
               ballTrail: [cfg.teePoint, ...recentBalls.map((b) => b.pt)],
               sourceType,
               storedFrameCount: frames.length,
+              profileId: activeProfileRef.current.id,
+              ballType: activeProfileRef.current.ballType,
             };
 
             onSwingCapturedRef.current(clip, {
@@ -1044,7 +1075,13 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
         const showCvDebug = captureSettingsRef.current.showCvDebugOverlays;
 
         if (sourceMode === 'simulator') {
-          const simTel = simulatorRef.current.renderFrame(ctx, w, h, cfg, nowMs);
+          const curProf = activeProfileRef.current;
+          const visualOpts = {
+            accentColor: curProf.accentColor,
+            jerseyNumber: curProf.jerseyNumber,
+            ballType: curProf.ballType,
+          };
+          const simTel = simulatorRef.current.renderFrame(ctx, w, h, cfg, nowMs, visualOpts);
           const decision = classifierRef.current.processFrame({
             timestampMs: nowMs,
             teeBallPresent: simTel.teeBallPresent,
@@ -1103,6 +1140,8 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
                 accentColor: pCtx.accentColor,
                 jerseyNumber: pCtx.jerseyNumber,
                 ageGroup: pCtx.ageGroup,
+                visualOptions: visualOpts,
+                profileId: curProf.id,
               });
               onSwingCapturedRef.current(clip, activityEvent);
               onSwingFinalizedRef.current(clip);
@@ -1397,6 +1436,134 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
 
   return (
     <div className="max-w-4xl mx-auto space-y-3.5">
+      {/* Live Switch-Hitter L/R Toggle Chip */}
+      {activeProfile.handedness === 'S' && onSwitchSideToggle && (
+        <div className="flex items-center justify-end gap-2 text-xs">
+          <span className="text-[#8FA1B3]">Switch-hitter side:</span>
+          <div
+            className="inline-flex items-center rounded-lg bg-[#131A22] border border-[#24303F] p-0.5"
+            role="group"
+            aria-label="Live switch hitter side"
+          >
+            {(['LHH', 'RHH'] as const).map((side) => (
+              <button
+                key={side}
+                type="button"
+                aria-pressed={calibration.handedness === side}
+                onClick={() => onSwitchSideToggle(side)}
+                className={`min-h-[30px] px-2.5 rounded-md text-xs font-mono-tabular font-bold ${
+                  calibration.handedness === side
+                    ? 'bg-amber-500 text-[#0B0F14]'
+                    : 'text-[#8FA1B3] hover:text-[#F4F7FA]'
+                }`}
+              >
+                {side === 'LHH' ? 'L' : 'R'}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Auto-Rotate / Derby UP NEXT Banner */}
+      {upNextBanner && upNextBanner.expiresAtMs > Date.now() && (
+        <div
+          data-testid="capture-up-next-banner"
+          className="flex flex-wrap items-center justify-center gap-3 px-4 py-3 rounded-xl border border-white/20 text-center"
+          style={{ backgroundColor: `${upNextBanner.nextAccentColor}24` }}
+        >
+          <span
+            className="w-8 h-8 rounded-full flex items-center justify-center text-xs font-mono-tabular font-bold text-[#0B0F14] shrink-0"
+            style={{ backgroundColor: upNextBanner.nextAccentColor }}
+          >
+            #{upNextBanner.nextJerseyNumber}
+          </span>
+          <span className="font-display text-xl sm:text-2xl font-bold tracking-wide text-[#F4F7FA]">
+            UP NEXT: {upNextBanner.nextPlayerName}
+          </span>
+          <span className="text-xs font-mono-tabular text-[#CBD5E1]">
+            {upNextBanner.swingsPerTurn} swings
+          </span>
+        </div>
+      )}
+
+      {/* Post-Swing Toast with 1-Tap Reassign Hitter */}
+      {recentToastClip && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-[#131A22] border border-emerald-500/40 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-2 text-[#F4F7FA]">
+            <span className="font-mono-tabular font-semibold text-emerald-300">
+              Swing #{recentToastClip.swingNumber}: {recentToastClip.exitVelo.toFixed(1)} mph ·{' '}
+              {recentToastClip.launchAngle.toFixed(1)}°
+            </span>
+            {profiles.length > 1 && onReassignSwing && (
+              <div className="flex flex-wrap items-center gap-1.5 ml-1">
+                <span className="text-[#8FA1B3]">Wrong kid? Move to:</span>
+                {profiles
+                  .filter((p) => p.id !== recentToastClip.profileId)
+                  .map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => onReassignSwing(recentToastClip.clipId, p.id)}
+                      className="min-h-[30px] pl-1 pr-2 rounded-full bg-[#0B0F14] border text-[#F4F7FA] hover:bg-[#1A232E] flex items-center gap-1 font-semibold"
+                      style={{ borderColor: `${p.accentColor}88` }}
+                    >
+                      <span
+                        className="w-4 h-4 rounded-full flex items-center justify-center text-[9px] font-mono-tabular font-bold text-[#0B0F14]"
+                        style={{ backgroundColor: p.accentColor }}
+                      >
+                        {p.jerseyNumber}
+                      </span>
+                      {p.nickname?.trim() || p.name.split(/\s+/)[0]}
+                    </button>
+                  ))}
+              </div>
+            )}
+          </div>
+          {onDismissToast && (
+            <button
+              type="button"
+              onClick={onDismissToast}
+              className="text-[11px] text-[#8FA1B3] hover:text-[#F4F7FA] px-2 py-0.5"
+            >
+              Dismiss
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Compact Derby Leaderboard in Capture View */}
+      {cageMode === 'derby' && derbyStandings.length > 0 && (
+        <div className="p-3 rounded-xl bg-[#131A22] border border-amber-500/40 flex flex-wrap items-center gap-3 text-xs">
+          <span className="font-mono-tabular font-semibold text-amber-300 uppercase tracking-wider">
+            Derby
+          </span>
+          {derbyStandings.map((entry, idx) => (
+            <div
+              key={entry.profileId}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0B0F14] border border-[#24303F]"
+            >
+              <span className="font-mono-tabular text-[#8FA1B3]">{idx + 1}.</span>
+              <span
+                className="w-4 h-4 rounded-full flex items-center justify-center text-[9px] font-mono-tabular font-bold text-[#0B0F14]"
+                style={{ backgroundColor: entry.accentColor }}
+              >
+                {entry.jerseyNumber}
+              </span>
+              <span className="font-semibold text-[#F4F7FA]">{entry.name}</span>
+              <span className="font-mono-tabular text-amber-400 font-bold">
+                {entry.points.toFixed(0)} pt
+              </span>
+              <span className="font-mono-tabular text-[#8FA1B3]">
+                ({entry.swingsTaken}/{entry.swingsLimit})
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* Main 16:9 Viewport with Minimal Live CaptureHudOverlay */}
       <div className="relative rounded-2xl overflow-hidden border border-[#24303F] bg-[#0D131B]">
         <video

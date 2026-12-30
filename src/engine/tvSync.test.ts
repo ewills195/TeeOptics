@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { CapturedFrame, PlayerProfile, SwingClip } from '../types/baseball';
+import type {
+  CapturedFrame,
+  PlayerProfile,
+  SwingClip,
+  TvSessionSnapshotPayload,
+} from '../types/baseball';
 import {
   buildPairingUrl,
   decodeClipBinary,
@@ -13,6 +18,7 @@ import {
   parsePairingCodeFromHash,
   prepareClipForTvTransfer,
   splitPairingCode,
+  TvSyncSession,
 } from './tvSync';
 
 function makeSampleClip(frameCount: number, contactFrameIndex: number): SwingClip {
@@ -109,10 +115,23 @@ test('formatProfileForTv masks player name to initials when enabled', () => {
   const profile: PlayerProfile = {
     id: 'p1',
     name: 'Maya Reyes',
+    jerseyNumber: '12',
+    accentColor: '#F59E0B',
+    handedness: 'R',
     bats: 'RHH',
+    ballType: 'baseball',
+    ageDivision: '12U',
     ageGroup: 'High School',
-    batSpec: '33" / 30 oz BBCOR',
-    heightLabel: `5'10"`,
+    batSpec: { lengthIn: 31, weightOz: 21 },
+    batSpecLabel: '31" / 21 oz (-10)',
+    heightLabel: `5'2"`,
+    targetLaunchAngle: { min: 8, max: 22 },
+    personalRecords: {
+      maxExitVelo: 76.1,
+      maxBatSpeed: 62.4,
+      maxDistance: 242,
+      bestBarrelStreak: 3,
+    },
     createdAtIso: '2026-10-25T16:00:00.000Z',
   };
   assert.equal(formatProfileForTv(profile, false), 'Maya Reyes');
@@ -159,4 +178,159 @@ test('encodeClipBinary and decodeClipBinary round-trip cleanly and reject malfor
   assert.equal(decodeClipBinary(new Uint8Array(0)), null);
   assert.equal(decodeClipBinary(new TextEncoder().encode('{not valid json')), null);
   assert.equal(decodeClipBinary(new TextEncoder().encode('{"hello":"world"}')), null);
+});
+
+test('TvSyncSession broadcasts active-player switch, UP NEXT banner, and derby leaderboard payloads', async () => {
+  const originalBC = (globalThis as { BroadcastChannel?: unknown }).BroadcastChannel;
+  const channels = new Map<string, Set<MockBroadcastChannel>>();
+
+  class MockBroadcastChannel {
+    public readonly name: string;
+    public onmessage: ((ev: { data: unknown }) => void) | null = null;
+    private closed = false;
+
+    constructor(name: string) {
+      this.name = name;
+      let set = channels.get(name);
+      if (!set) {
+        set = new Set();
+        channels.set(name, set);
+      }
+      set.add(this);
+    }
+
+    public postMessage(data: unknown): void {
+      if (this.closed) return;
+      const peers = channels.get(this.name);
+      if (!peers) return;
+      for (const peer of peers) {
+        if (peer !== this && !peer.closed) {
+          peer.onmessage?.({ data });
+        }
+      }
+    }
+
+    public close(): void {
+      this.closed = true;
+      channels.get(this.name)?.delete(this);
+    }
+  }
+
+  (globalThis as { BroadcastChannel?: unknown }).BroadcastChannel = MockBroadcastChannel;
+
+  const receivedSnapshots: TvSessionSnapshotPayload[] = [];
+  const code = 'K7M4-9P2X';
+
+  const tv = new TvSyncSession('tv', code, {
+    onSession: (snap) => {
+      receivedSnapshots.push(snap);
+    },
+  });
+  const phone = new TvSyncSession('phone', code);
+
+  try {
+    await tv.connect();
+    await phone.connect();
+
+    const expiresAtMs = Date.now() + 5000;
+    const switchSnapshot: TvSessionSnapshotPayload = {
+      profileLabel: 'Devon Brooks',
+      bats: 'LHH',
+      batSpec: '30" / 19 oz',
+      sessionLabel: 'Sibling Rotation',
+      teeLocation: 'Middle',
+      summary: {
+        swingCount: 5,
+        avgExitVeloMph: 60.5,
+        peakExitVeloMph: 62.1,
+        avgBatSpeedMph: 50.8,
+        peakBatSpeedMph: 51.6,
+        avgLaunchAngleDeg: 18.2,
+        avgAttackAngleDeg: 11.1,
+        avgSmashFactor: 1.19,
+        sweetSpotPct: 80,
+        exitVeloStdDev: 1.4,
+        battedBallCounts: {
+          'Ground Ball': 0,
+          'Line Drive': 4,
+          'Fly Ball': 1,
+          'Pop Up': 0,
+        },
+        earlyAvgExitVelo: 59.8,
+        lateAvgExitVelo: 61.2,
+        exitVeloDeltaEarlyToLate: 1.4,
+        launchAngleDeltaEarlyToLate: 1.2,
+        insights: [],
+      },
+      recentExitVelos: [58.7, 60.4, 62.1],
+      overlays: {
+        showBatPath: true,
+        showLaunchVector: true,
+        showAttackAngle: true,
+        showMetricsHud: true,
+        showTripodGrid: true,
+      },
+      latestClipId: 'clip-d2',
+      updatedAtMs: Date.now(),
+      activeProfileId: 'profile-devon',
+      jerseyNumber: '7',
+      accentColor: '#38BDF8',
+      ballType: 'softball_11',
+      ageDivision: '10U',
+      personalRecords: {
+        maxExitVelo: 62.1,
+        maxBatSpeed: 51.6,
+        maxDistance: 175,
+        bestBarrelStreak: 4,
+      },
+      cageMode: 'derby',
+      upNextBanner: {
+        nextProfileId: 'profile-devon',
+        nextPlayerName: 'Devon',
+        nextJerseyNumber: '7',
+        nextAccentColor: '#38BDF8',
+        previousPlayerName: 'Maya',
+        swingsCompleted: 5,
+        swingsPerTurn: 5,
+        expiresAtMs,
+      },
+      derbyLeaderboard: [
+        {
+          profileId: 'profile-devon',
+          name: 'Devon',
+          jerseyNumber: '7',
+          accentColor: '#38BDF8',
+          ageDivision: '10U',
+          swingsTaken: 5,
+          swingsLimit: 5,
+          barrels: 4,
+          maxExitVeloMph: 62.1,
+          maxDistanceFt: 175,
+          points: 465.2,
+        },
+      ],
+    };
+
+    await phone.sendSession(switchSnapshot);
+
+    assert.equal(receivedSnapshots.length, 1);
+    const rx = receivedSnapshots[0];
+    assert.equal(rx.activeProfileId, 'profile-devon');
+    assert.equal(rx.jerseyNumber, '7');
+    assert.equal(rx.accentColor, '#38BDF8');
+    assert.equal(rx.ballType, 'softball_11');
+    assert.equal(rx.ageDivision, '10U');
+    assert.equal(rx.personalRecords?.maxExitVelo, 62.1);
+    assert.equal(rx.cageMode, 'derby');
+    assert.equal(rx.upNextBanner?.nextPlayerName, 'Devon');
+    assert.equal(rx.upNextBanner?.nextJerseyNumber, '7');
+    assert.equal(rx.upNextBanner?.swingsPerTurn, 5);
+    assert.equal(rx.upNextBanner?.expiresAtMs, expiresAtMs);
+    assert.equal(rx.derbyLeaderboard?.length, 1);
+    assert.equal(rx.derbyLeaderboard?.[0].points, 465.2);
+  } finally {
+    await phone.disconnect();
+    await tv.disconnect();
+    (globalThis as { BroadcastChannel?: unknown }).BroadcastChannel = originalBC;
+  }
 });

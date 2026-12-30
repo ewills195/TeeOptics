@@ -2,10 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BarChart3, Camera, Film, Monitor, Tv, User } from 'lucide-react';
 import type {
   ActivityEvent,
+  CageModeConfig,
   CalibrationConfig,
   CalibrationPreset,
   CaptureSessionSettings,
   ClipStorageStats,
+  Handedness,
   HittingSession,
   OverlaySettings,
   PlayerProfile,
@@ -15,9 +17,13 @@ import type {
   TvPrivacySettings,
   TvSessionSnapshotPayload,
   TvSyncDiagnostics,
+  UpNextBannerPayload,
 } from './types/baseball';
 import {
+  exportFullBackupJson,
   loadPersistedState,
+  parseFullBackupJson,
+  reassignSwingBetweenProfiles,
   savePersistedState,
   type PersistedAppState,
 } from './store/storage';
@@ -29,14 +35,20 @@ import {
   saveClipFrames,
   setClipFavorite,
 } from './store/clipStorage';
-import { computeSessionSummary } from './engine/analytics';
+import {
+  computeDerbyStandings,
+  computeSessionSummary,
+  formatBatSpec,
+  recomputeAllProfileRecords,
+} from './engine/analytics';
+import { applyProfileToCalibration } from './engine/physics';
 import {
   formatProfileForTv,
   normalizePairingCode,
   parsePairingCodeFromHash,
   TvSyncSession,
 } from './engine/tvSync';
-import { CaptureStudio } from './components/CaptureStudio';
+import { CaptureStudio, type PostSwingToastData } from './components/CaptureStudio';
 import { ReplayAnalyzer } from './components/ReplayAnalyzer';
 import { SessionReportView } from './components/SessionReportView';
 import { ProfileProgressView } from './components/ProfileProgressView';
@@ -44,6 +56,11 @@ import { HdmiDisplayOverlay } from './components/HdmiDisplayOverlay';
 import { FireTvReceiver } from './components/FireTvReceiver';
 import { TvPairModal } from './components/TvPairModal';
 import { OfflineIndicator } from './components/PWAInstallButton';
+import { PlayerSwitcherBar } from './components/PlayerSwitcherBar';
+import {
+  HitterProfileModal,
+  type HitterProfileDraft,
+} from './components/HitterProfileModal';
 
 type ActiveTab = 'capture' | 'replay' | 'session' | 'progress';
 
@@ -98,6 +115,23 @@ function PhoneApp() {
   const [storageStats, setStorageStats] = useState<ClipStorageStats | null>(null);
   const [hdmiLiveStatus, setHdmiLiveStatus] = useState<TvLiveStatusPayload | null>(null);
 
+  // Multi-kid profile modal, sibling cage mode, derby, & post-swing reassignment toast
+  const [profileModal, setProfileModal] = useState<{
+    open: boolean;
+    editing: PlayerProfile | null;
+  }>({ open: false, editing: null });
+  const [cageMode, setCageMode] = useState<CageModeConfig>(() => ({
+    mode: 'free_hit',
+    participantIds: appState.profiles.map((p) => p.id),
+    swingsPerTurn: 5,
+    audioCalloutEnabled: false,
+    derbyScoring: 'age_fair',
+  }));
+  const [turnSwingCount, setTurnSwingCount] = useState<number>(0);
+  const [upNextBanner, setUpNextBanner] = useState<UpNextBannerPayload | null>(null);
+  const [derbySwingsByProfile, setDerbySwingsByProfile] = useState<Record<string, SwingClip[]>>({});
+  const [recentToastClip, setRecentToastClip] = useState<PostSwingToastData | null>(null);
+
   // Fire TV real-time encrypted sync state
   const [tvPairOpen, setTvPairOpen] = useState<boolean>(false);
   const [tvCode, setTvCode] = useState<string | null>(null);
@@ -118,10 +152,23 @@ function PhoneApp() {
   hdmiOpenRef.current = hdmiOpen;
   const appStateRef = useRef(appState);
   appStateRef.current = appState;
+  const cageModeRef = useRef(cageMode);
+  cageModeRef.current = cageMode;
+  const turnSwingCountRef = useRef(turnSwingCount);
+  turnSwingCountRef.current = turnSwingCount;
+  const upNextTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     savePersistedState(appState);
   }, [appState]);
+
+  useEffect(() => {
+    return () => {
+      if (upNextTimerRef.current !== null) window.clearTimeout(upNextTimerRef.current);
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
   const refreshStorageStats = useCallback(async (sessions?: HittingSession[]) => {
     const protectedIds = getFavoriteClipIds(sessions ?? appStateRef.current.sessions);
@@ -187,19 +234,38 @@ function PhoneApp() {
       profileSessions.reduce((acc, s) => acc + s.swings.length, 0) >= 2,
   );
 
+  const derbyStandings = useMemo(() => {
+    if (cageMode.mode !== 'derby') return [];
+    const participants = appState.profiles.filter((p) =>
+      cageMode.participantIds.length > 0
+        ? cageMode.participantIds.includes(p.id)
+        : true,
+    );
+    return computeDerbyStandings({
+      profiles: participants,
+      swingsByProfile: derbySwingsByProfile,
+      swingsLimit: cageMode.swingsPerTurn,
+      scoring: cageMode.derbyScoring,
+    });
+  }, [cageMode, appState.profiles, derbySwingsByProfile]);
+
   const rotationLabel = useMemo(() => {
-    if (appState.captureSettings.derbyMode) return 'HR DERBY';
+    if (cageMode.mode === 'derby' || appState.captureSettings.derbyMode) return 'HR DERBY';
     if (
-      appState.captureSettings.autoRotateInterval !== 'off' &&
+      (cageMode.mode === 'auto_rotate' || appState.captureSettings.autoRotateInterval !== 'off') &&
       appState.profiles.length > 1
     ) {
-      const curIdx = appState.profiles.findIndex((p) => p.id === activeProfile.id);
-      const next = appState.profiles[(curIdx + 1) % appState.profiles.length];
-      const nextFirst = next.name.trim().split(/\s+/)[0] || next.name;
+      const lineup =
+        cageMode.mode === 'auto_rotate' && cageMode.participantIds.length >= 2
+          ? appState.profiles.filter((p) => cageMode.participantIds.includes(p.id))
+          : appState.profiles;
+      const curIdx = lineup.findIndex((p) => p.id === activeProfile.id);
+      const next = lineup[(curIdx + 1) % lineup.length];
+      const nextFirst = next?.nickname?.trim() || next?.name.trim().split(/\s+/)[0] || next?.name || '';
       return `AUTO-ROTATE · NEXT: ${nextFirst.toUpperCase()}`;
     }
     return undefined;
-  }, [appState.captureSettings, appState.profiles, activeProfile.id]);
+  }, [cageMode, appState.captureSettings, appState.profiles, activeProfile.id]);
 
   const buildTvSnapshot = useCallback((): TvSessionSnapshotPayload => {
     const accentColor =
@@ -209,8 +275,8 @@ function PhoneApp() {
       String(((activeProfile.name.charCodeAt(0) + activeProfile.name.length) % 88) + 2);
     return {
       profileLabel: formatProfileForTv(activeProfile, tvPrivacy.maskPlayerName),
-      bats: activeProfile.bats,
-      batSpec: activeProfile.batSpec,
+      bats: appState.calibration.handedness,
+      batSpec: formatBatSpec(activeProfile),
       sessionLabel: activeSession?.label ?? 'Live Cage Session',
       teeLocation: activeSession?.teeLocation ?? 'Middle',
       summary: activeSummary,
@@ -224,10 +290,19 @@ function PhoneApp() {
       personalBestEvMph,
       isPersonalRecord: isLatestClipPr,
       rotationLabel,
-      derbyMode: appState.captureSettings.derbyMode,
+      derbyMode: appState.captureSettings.derbyMode || cageMode.mode === 'derby',
+      activeProfileId: activeProfile.id,
+      ballType: activeProfile.ballType,
+      ageDivision: activeProfile.ageDivision,
+      personalRecords: activeProfile.personalRecords,
+      cageMode: cageMode.mode,
+      upNextBanner:
+        upNextBanner && upNextBanner.expiresAtMs > Date.now() ? upNextBanner : null,
+      derbyLeaderboard: cageMode.mode === 'derby' ? derbyStandings : undefined,
     };
   }, [
     activeProfile,
+    appState.calibration.handedness,
     activeSession,
     activeSummary,
     activeSwings,
@@ -238,6 +313,9 @@ function PhoneApp() {
     isLatestClipPr,
     rotationLabel,
     appState.captureSettings.derbyMode,
+    cageMode.mode,
+    upNextBanner,
+    derbyStandings,
   ]);
 
   const buildTvSnapshotRef = useRef(buildTvSnapshot);
@@ -429,6 +507,46 @@ function PhoneApp() {
 
   const pendingCapturedClipIdRef = useRef<string | null>(null);
 
+  const speakUpNext = useCallback((text: string) => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    try {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(text);
+      utter.rate = 1.05;
+      window.speechSynthesis.speak(utter);
+    } catch {
+      // Ignore speech synthesis errors on restricted devices
+    }
+  }, []);
+
+  const showUpNextBanner = useCallback(
+    (payload: UpNextBannerPayload, shouldSpeak: boolean) => {
+      setUpNextBanner(payload);
+      if (upNextTimerRef.current !== null) {
+        window.clearTimeout(upNextTimerRef.current);
+      }
+      upNextTimerRef.current = window.setTimeout(() => {
+        setUpNextBanner(null);
+        upNextTimerRef.current = null;
+      }, 5000);
+      if (shouldSpeak) {
+        speakUpNext(`Up next, number ${payload.nextJerseyNumber}, ${payload.nextPlayerName}`);
+      }
+    },
+    [speakUpNext],
+  );
+
+  const showPostSwingToast = useCallback((toast: PostSwingToastData) => {
+    setRecentToastClip(toast);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setRecentToastClip(null);
+      toastTimerRef.current = null;
+    }, 10000);
+  }, []);
+
   const handleSwingCaptured = useCallback(
     (clip: SwingClip, event: ActivityEvent) => {
       setActivityEvents((prev) => [event, ...prev].slice(0, 30));
@@ -444,6 +562,21 @@ function PhoneApp() {
           protectedClipIds: protectedIds,
         }).then(() => refreshStorageStats());
       }
+
+      const curState = appStateRef.current;
+      const ownerId = curState.activeProfileId;
+      const owner =
+        curState.profiles.find((p) => p.id === ownerId) ?? curState.profiles[0];
+      const taggedClip: SwingClip = {
+        ...clip,
+        profileId: owner.id,
+        ballType: owner.ballType,
+      };
+      const ownerSession = curState.sessions.find(
+        (s) => s.id === curState.activeSessionId && s.profileId === owner.id && !s.endedAtIso,
+      );
+      const nextSwingNum = ownerSession ? ownerSession.swings.length + 1 : 1;
+
       setAppState((prev) => {
         const { nextState, sessionId } = ensureActiveSession(prev);
         const sessions = nextState.sessions.map((s) =>
@@ -451,15 +584,131 @@ function PhoneApp() {
             ? {
                 ...s,
                 fps: nextState.calibration.fps,
-                swings: [...s.swings, { ...clip, swingNumber: s.swings.length + 1 }],
+                swings: [
+                  ...s.swings,
+                  {
+                    ...taggedClip,
+                    profileId: nextState.activeProfileId,
+                    swingNumber: s.swings.length + 1,
+                  },
+                ],
               }
             : s,
         );
-        return { ...nextState, sessions };
+        const profiles = recomputeAllProfileRecords(nextState.profiles, sessions);
+        return { ...nextState, profiles, sessions };
       });
+
+      showPostSwingToast({
+        clipId: taggedClip.id,
+        profileId: owner.id,
+        swingNumber: nextSwingNum,
+        exitVelo: taggedClip.metrics.exitVelocityMph,
+        launchAngle: taggedClip.metrics.launchAngleDeg,
+      });
+
+      const modeCfg = cageModeRef.current;
+      if (modeCfg.mode === 'derby') {
+        setDerbySwingsByProfile((prev) => ({
+          ...prev,
+          [owner.id]: [...(prev[owner.id] ?? []), taggedClip],
+        }));
+      }
+
+      const validParticipants = modeCfg.participantIds.filter((id) =>
+        curState.profiles.some((p) => p.id === id),
+      );
+      if (
+        (modeCfg.mode === 'auto_rotate' || modeCfg.mode === 'derby') &&
+        validParticipants.length >= 2
+      ) {
+        const nextCount = turnSwingCountRef.current + 1;
+        if (nextCount >= modeCfg.swingsPerTurn) {
+          const curIdx = validParticipants.indexOf(owner.id);
+          const nextIdx = curIdx >= 0 ? (curIdx + 1) % validParticipants.length : 0;
+          const nextProfileId = validParticipants[nextIdx];
+          const nextProfile = curState.profiles.find((p) => p.id === nextProfileId);
+          setTurnSwingCount(0);
+          if (nextProfile) {
+            showUpNextBanner(
+              {
+                nextProfileId: nextProfile.id,
+                nextPlayerName: nextProfile.nickname?.trim() || nextProfile.name.split(/\s+/)[0],
+                nextJerseyNumber: nextProfile.jerseyNumber,
+                nextAccentColor: nextProfile.accentColor,
+                previousPlayerName: owner.nickname?.trim() || owner.name.split(/\s+/)[0],
+                swingsCompleted: nextCount,
+                swingsPerTurn: modeCfg.swingsPerTurn,
+                expiresAtMs: Date.now() + 5000,
+              },
+              modeCfg.audioCalloutEnabled && !curState.captureSettings.audioMuted,
+            );
+            setAppState((prev) => {
+              const target = prev.profiles.find((p) => p.id === nextProfile.id);
+              if (!target) return prev;
+              const pSessions = prev.sessions.filter((s) => s.profileId === nextProfile.id);
+              const latest = pSessions[pSessions.length - 1];
+              let nextSessions = prev.sessions;
+              let nextSessionId = latest?.id ?? '';
+              if (!latest) {
+                const fresh: HittingSession = {
+                  id: `sess-${Date.now()}`,
+                  profileId: nextProfile.id,
+                  startedAtIso: new Date().toISOString(),
+                  endedAtIso: null,
+                  label: 'Middle Tee Session',
+                  teeLocation: 'Middle',
+                  fps: prev.calibration.fps,
+                  swings: [],
+                  ignoredEventsCount: 0,
+                };
+                nextSessions = [...prev.sessions, fresh];
+                nextSessionId = fresh.id;
+              }
+              return {
+                ...prev,
+                activeProfileId: nextProfile.id,
+                sessions: nextSessions,
+                activeSessionId: nextSessionId,
+                calibration: applyProfileToCalibration(prev.calibration, target),
+              };
+            });
+            setSelectedSwingId(null);
+            setInspectedSessionId(null);
+          }
+        } else {
+          setTurnSwingCount(nextCount);
+        }
+      }
     },
-    [ensureActiveSession, refreshStorageStats],
+    [ensureActiveSession, refreshStorageStats, showPostSwingToast, showUpNextBanner],
   );
+
+  const handleReassignSwing = useCallback((clipId: string, targetProfileId: string) => {
+    setAppState((prev) => reassignSwingBetweenProfiles(prev, clipId, targetProfileId));
+    setDerbySwingsByProfile((prev) => {
+      let moved: SwingClip | null = null;
+      const next: Record<string, SwingClip[]> = {};
+      for (const [pid, list] of Object.entries(prev)) {
+        const keep: SwingClip[] = [];
+        for (const sw of list) {
+          if (sw.id === clipId) {
+            moved = { ...sw, profileId: targetProfileId };
+          } else {
+            keep.push(sw);
+          }
+        }
+        next[pid] = keep;
+      }
+      if (moved) {
+        next[targetProfileId] = [...(next[targetProfileId] ?? []), moved];
+      }
+      return moved ? next : prev;
+    });
+    setRecentToastClip((prev) =>
+      prev && prev.clipId === clipId ? { ...prev, profileId: targetProfileId } : prev,
+    );
+  }, []);
 
   useEffect(() => {
     const pendingId = pendingCapturedClipIdRef.current;
@@ -772,22 +1021,63 @@ function PhoneApp() {
         activeProfileId: profileId,
         sessions: nextSessions,
         activeSessionId: nextSessionId,
-        calibration: {
-          ...prev.calibration,
-          handedness: target.bats,
-          launchDirection: target.bats === 'RHH' ? 'right' : 'left',
-        },
+        calibration: applyProfileToCalibration(prev.calibration, target),
       };
     });
     setSelectedSwingId(null);
     setInspectedSessionId(null);
   }, []);
 
-  const handleCreateProfile = useCallback(
-    (input: Omit<PlayerProfile, 'id' | 'createdAtIso'>) => {
+  const handleSwitchSideToggle = useCallback((side: Handedness) => {
+    setAppState((prev) => {
+      const target = prev.profiles.find((p) => p.id === prev.activeProfileId);
+      if (!target) return prev;
+      const nextProfiles = prev.profiles.map((p) =>
+        p.id === target.id ? { ...p, bats: side } : p,
+      );
+      return {
+        ...prev,
+        profiles: nextProfiles,
+        calibration: applyProfileToCalibration(prev.calibration, { ...target, bats: side }, side),
+      };
+    });
+  }, []);
+
+  const handleSaveProfileDraft = useCallback(
+    (draft: HitterProfileDraft, editingProfileId?: string) => {
+      if (editingProfileId) {
+        setAppState((prev) => {
+          const updatedProfiles = prev.profiles.map((p) =>
+            p.id === editingProfileId
+              ? {
+                  ...p,
+                  ...draft,
+                }
+              : p,
+          );
+          const recomputed = recomputeAllProfileRecords(updatedProfiles, prev.sessions);
+          const updatedActive = recomputed.find((p) => p.id === prev.activeProfileId);
+          return {
+            ...prev,
+            profiles: recomputed,
+            calibration:
+              prev.activeProfileId === editingProfileId && updatedActive
+                ? applyProfileToCalibration(prev.calibration, updatedActive)
+                : prev.calibration,
+          };
+        });
+        return;
+      }
+
       const newProfile: PlayerProfile = {
-        ...input,
+        ...draft,
         id: `profile-${Date.now()}`,
+        personalRecords: {
+          maxExitVelo: 0,
+          maxBatSpeed: 0,
+          maxDistance: 0,
+          bestBarrelStreak: 0,
+        },
         createdAtIso: new Date().toISOString(),
       };
       const firstSession: HittingSession = {
@@ -797,7 +1087,7 @@ function PhoneApp() {
         endedAtIso: null,
         label: 'Initial Tee Session',
         teeLocation: 'Middle',
-        fps: appState.calibration.fps,
+        fps: appStateRef.current.calibration.fps,
         swings: [],
         ignoredEventsCount: 0,
       };
@@ -807,37 +1097,88 @@ function PhoneApp() {
         activeProfileId: newProfile.id,
         sessions: [...prev.sessions, firstSession],
         activeSessionId: firstSession.id,
-        calibration: {
-          ...prev.calibration,
-          handedness: newProfile.bats,
-          launchDirection: newProfile.bats === 'RHH' ? 'right' : 'left',
-        },
+        calibration: applyProfileToCalibration(prev.calibration, newProfile),
+      }));
+      setCageMode((prev) => ({
+        ...prev,
+        participantIds: prev.participantIds.includes(newProfile.id)
+          ? prev.participantIds
+          : [...prev.participantIds, newProfile.id],
       }));
       setSelectedSwingId(null);
       setInspectedSessionId(firstSession.id);
     },
-    [appState.calibration.fps],
+    [],
   );
 
   const handleDeleteProfile = useCallback((profileId: string) => {
     setAppState((prev) => {
       if (prev.profiles.length <= 1) return prev;
       const remaining = prev.profiles.filter((p) => p.id !== profileId);
-      const nextActive =
+      const nextActiveId =
         prev.activeProfileId === profileId ? remaining[0].id : prev.activeProfileId;
+      const nextActive = remaining.find((p) => p.id === nextActiveId) ?? remaining[0];
       const remainingSessions = prev.sessions.filter((s) => s.profileId !== profileId);
       const nextSessionsForActive = remainingSessions.filter(
-        (s) => s.profileId === nextActive,
+        (s) => s.profileId === nextActiveId,
       );
       return {
         ...prev,
         profiles: remaining,
-        activeProfileId: nextActive,
+        activeProfileId: nextActiveId,
         sessions: remainingSessions,
         activeSessionId:
           nextSessionsForActive[nextSessionsForActive.length - 1]?.id ?? '',
+        calibration: applyProfileToCalibration(prev.calibration, nextActive),
       };
     });
+    setCageMode((prev) => ({
+      ...prev,
+      participantIds: prev.participantIds.filter((id) => id !== profileId),
+    }));
+  }, []);
+
+  const handleExportBackupJson = useCallback(() => {
+    const json = exportFullBackupJson(appStateRef.current);
+    const blob = new Blob([json], { type: 'application/json;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `teeoptics-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }, []);
+
+  const handleImportBackupJson = useCallback((jsonText: string) => {
+    const restored = parseFullBackupJson(jsonText);
+    if (!restored) {
+      return { ok: false, message: 'Invalid backup file. Choose a TeeOptics JSON backup.' };
+    }
+    setAppState(restored);
+    setCageMode((prev) => ({
+      ...prev,
+      participantIds: restored.profiles.map((p) => p.id),
+    }));
+    setSelectedSwingId(null);
+    setInspectedSessionId(null);
+    return {
+      ok: true,
+      message: `Restored ${restored.profiles.length} profile(s) and ${restored.sessions.length} session(s).`,
+    };
+  }, []);
+
+  const handleUpdateCageMode = useCallback((next: CageModeConfig) => {
+    setCageMode(next);
+    setTurnSwingCount(0);
+    if (next.mode === 'free_hit') {
+      setUpNextBanner(null);
+    }
+  }, []);
+
+  const handleResetDerby = useCallback(() => {
+    setDerbySwingsByProfile({});
+    setTurnSwingCount(0);
+    setUpNextBanner(null);
   }, []);
 
   const navItems: { id: ActiveTab; label: string; icon: typeof Camera }[] = [
@@ -917,6 +1258,20 @@ function PhoneApp() {
         </div>
       </header>
 
+      {/* Persistent 1-Tap Kid Switcher & Cage Mode Bar */}
+      <PlayerSwitcherBar
+        profiles={appState.profiles}
+        activeProfile={activeProfile}
+        activeHandedness={appState.calibration.handedness}
+        cageMode={cageMode}
+        turnSwingCount={turnSwingCount}
+        onSwitchProfile={handleSwitchProfile}
+        onAddHitter={() => setProfileModal({ open: true, editing: null })}
+        onSwitchSideToggle={handleSwitchSideToggle}
+        onUpdateCageMode={handleUpdateCageMode}
+        onResetDerby={handleResetDerby}
+      />
+
       {/* Main Workspace */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-6 pb-24 md:pb-10">
         {activeTab === 'capture' && (
@@ -941,6 +1296,8 @@ function PhoneApp() {
             onCommitDiscardClip={handleCommitDiscardClip}
             onRestoreSwing={handleRestoreSwing}
             onReassignLastSwing={handleReassignLastSwing}
+            onReassignSwing={handleReassignSwing}
+            onSwitchSideToggle={handleSwitchSideToggle}
             onToggleFavoriteSwing={handleToggleFavoriteSwing}
             onSwitchProfile={handleSwitchProfile}
             onSelectSwingForReplay={(clipId) => {
@@ -954,8 +1311,13 @@ function PhoneApp() {
             onLiveStatusChange={handleLiveStatusChange}
             tvPaired={tvPaired}
             onOpenTvPair={() => setTvPairOpen(true)}
-            shortcutsDisabled={hdmiOpen || tvPairOpen}
+            shortcutsDisabled={hdmiOpen || tvPairOpen || profileModal.open}
             disableEmbedded3D={hdmiOpen}
+            upNextBanner={upNextBanner}
+            cageMode={cageMode.mode}
+            derbyStandings={derbyStandings}
+            recentToastClip={recentToastClip}
+            onDismissToast={() => setRecentToastClip(null)}
           />
         )}
 
@@ -973,6 +1335,9 @@ function PhoneApp() {
             hydratingClipId={hydratingClipId}
             activeProfile={activeProfile}
             onToggleFavorite={handleToggleFavoriteSwing}
+            profiles={appState.profiles}
+            activeProfileId={activeProfile.id}
+            onReassignSwing={handleReassignSwing}
           />
         )}
 
@@ -991,6 +1356,9 @@ function PhoneApp() {
               handleSelectSwing(clipId);
               setActiveTab('replay');
             }}
+            profiles={appState.profiles}
+            onReassignSwing={handleReassignSwing}
+            derbyStandings={derbyStandings}
           />
         )}
 
@@ -1002,12 +1370,15 @@ function PhoneApp() {
             storageStats={storageStats}
             onPruneOldClips={handlePruneOldClips}
             onSwitchProfile={handleSwitchProfile}
-            onCreateProfile={handleCreateProfile}
+            onOpenAddModal={() => setProfileModal({ open: true, editing: null })}
+            onOpenEditModal={(profile) => setProfileModal({ open: true, editing: profile })}
             onDeleteProfile={handleDeleteProfile}
             onOpenSessionReport={(sid) => {
               setInspectedSessionId(sid);
               setActiveTab('session');
             }}
+            onExportBackupJson={handleExportBackupJson}
+            onImportBackupJson={handleImportBackupJson}
           />
         )}
       </main>
@@ -1047,7 +1418,7 @@ function PhoneApp() {
           liveStatus={hdmiLiveStatus}
           isPersonalRecord={isLatestClipPr}
           rotationLabel={rotationLabel}
-          derbyMode={appState.captureSettings.derbyMode}
+          derbyMode={appState.captureSettings.derbyMode || cageMode.mode === 'derby'}
           sessionSwingCount={activeSwings.length}
           onClose={() => setHdmiOpen(false)}
         />
@@ -1075,6 +1446,16 @@ function PhoneApp() {
             void tvSessionRef.current.sendClearTv();
           }
         }}
+      />
+
+      {/* Fast Add / Edit Hitter Profile Modal */}
+      <HitterProfileModal
+        open={profileModal.open}
+        initialProfile={profileModal.editing}
+        suggestedColorIndex={appState.profiles.length}
+        suggestedJerseyNumber={String(appState.profiles.length + 1)}
+        onClose={() => setProfileModal({ open: false, editing: null })}
+        onSave={handleSaveProfileDraft}
       />
 
       <OfflineIndicator />

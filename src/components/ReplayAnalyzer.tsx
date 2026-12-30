@@ -34,6 +34,9 @@ interface ReplayAnalyzerProps {
   hydratingClipId?: string | null;
   activeProfile?: PlayerProfile;
   onToggleFavorite?: (clipId: string) => void;
+  profiles?: PlayerProfile[];
+  activeProfileId?: string;
+  onReassignSwing?: (clipId: string, targetProfileId: string) => void;
 }
 
 type ReplayViewMode = '2d' | '3d' | 'split';
@@ -51,6 +54,9 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
   hydratingClipId = null,
   activeProfile,
   onToggleFavorite,
+  profiles = [],
+  activeProfileId,
+  onReassignSwing,
 }) => {
   const activeClip =
     swings.find((s) => s.id === selectedSwingId) ?? swings[swings.length - 1] ?? null;
@@ -369,6 +375,32 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
             </span>
           </div>
         </div>
+
+        {/* 1-Tap Reassign Hitter ("Wrong Kid Swung!") */}
+        {profiles.length > 1 && onReassignSwing && (
+          <div className="flex flex-wrap items-center gap-2 px-3.5 py-2 rounded-xl bg-[#131A22]/80 border border-[#24303F] text-xs">
+            <span className="text-[#8FA1B3] font-medium">Wrong kid swung? Move to:</span>
+            {profiles
+              .filter((p) => p.id !== (activeClip.profileId ?? activeProfileId))
+              .map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => onReassignSwing(activeClip.id, p.id)}
+                  className="min-h-[32px] pl-1.5 pr-2.5 rounded-full bg-[#0B0F14] border text-[#F4F7FA] hover:bg-[#1A232E] flex items-center gap-1.5 font-semibold transition-colors"
+                  style={{ borderColor: `${p.accentColor}88` }}
+                >
+                  <span
+                    className="w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-mono-tabular font-bold text-[#0B0F14]"
+                    style={{ backgroundColor: p.accentColor }}
+                  >
+                    #{p.jerseyNumber}
+                  </span>
+                  <span>{p.nickname?.trim() || p.name.split(/\s+/)[0]}</span>
+                </button>
+              ))}
+          </div>
+        )}
 
         {/* Synchronized 2D / 3D / Split Stage */}
         {viewMode === 'split' ? (

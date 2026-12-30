@@ -1,9 +1,14 @@
 import type {
+  BallColorMode,
   BallStreakDetection,
+  BallType,
   BattedBallType,
+  CalibrationConfig,
   FrameRateAssessment,
+  Handedness,
   MeasurementConfidence,
   MeasurementConfidenceDetails,
+  PlayerProfile,
   Point2D,
   SwingMetrics,
 } from '../types/baseball';
@@ -19,6 +24,81 @@ export const MPS_TO_MPH = 2.236936;
 export const MPH_TO_MPS = 1 / MPS_TO_MPH;
 export const METERS_TO_FEET = 3.28084;
 export const DEFAULT_ROLLING_SHUTTER_MS = 12; // Typical mobile smartphone CMOS row readout (~10-16ms)
+
+export interface BallPhysicsPreset {
+  ballType: BallType;
+  label: string;
+  shortLabel: string;
+  diameterM: number;
+  massKg: number;
+  dragCoefficient: number;
+  ballColorMode: BallColorMode;
+}
+
+export const BALL_TYPE_PRESETS: Record<BallType, BallPhysicsPreset> = {
+  baseball: {
+    ballType: 'baseball',
+    label: 'Baseball (9")',
+    shortLabel: 'Baseball',
+    diameterM: 0.0737,
+    massKg: 0.145,
+    dragCoefficient: 0.34,
+    ballColorMode: 'white',
+  },
+  softball_11: {
+    ballType: 'softball_11',
+    label: '11" Softball',
+    shortLabel: '11" SB',
+    diameterM: 0.0889,
+    massKg: 0.167,
+    dragCoefficient: 0.4,
+    ballColorMode: 'yellow',
+  },
+  softball_12: {
+    ballType: 'softball_12',
+    label: '12" Softball',
+    shortLabel: '12" SB',
+    diameterM: 0.0965,
+    massKg: 0.191,
+    dragCoefficient: 0.42,
+    ballColorMode: 'yellow',
+  },
+};
+
+export function getBallPhysicsPreset(ballType?: BallType): BallPhysicsPreset {
+  if (ballType && ballType in BALL_TYPE_PRESETS) {
+    return BALL_TYPE_PRESETS[ballType];
+  }
+  return BALL_TYPE_PRESETS.baseball;
+}
+
+export function resolveActiveHandedness(
+  profile: Pick<PlayerProfile, 'handedness' | 'bats'>,
+  switchOverride?: Handedness,
+): Handedness {
+  if (profile.handedness === 'R') return 'RHH';
+  if (profile.handedness === 'L') return 'LHH';
+  return switchOverride ?? profile.bats ?? 'RHH';
+}
+
+export function applyProfileToCalibration(
+  calibration: CalibrationConfig,
+  profile: PlayerProfile,
+  switchOverride?: Handedness,
+): CalibrationConfig {
+  const activeBats = resolveActiveHandedness(profile, switchOverride);
+  const preset = getBallPhysicsPreset(profile.ballType);
+  return {
+    ...calibration,
+    handedness: activeBats,
+    launchDirection: activeBats === 'RHH' ? 'right' : 'left',
+    ballType: preset.ballType,
+    ballDiameterM: preset.diameterM,
+    ballMassKg: preset.massKg,
+    dragCoefficient: preset.dragCoefficient,
+    ballColorMode: preset.ballColorMode,
+  };
+}
 
 export function defaultBallMassKgForDiameter(ballDiameterM: number): number {
   if (ballDiameterM >= 0.093) return SOFTBALL_12_MASS_KG;
@@ -1461,6 +1541,7 @@ export function buildSwingMetrics(params: {
   cameraRollDeg?: number;
   ballDiameterM?: number;
   ballMassKg?: number;
+  dragCoefficient?: number;
 }): SwingMetrics {
   const width = params.frameWidthPx ?? 640;
   const height = params.frameHeightPx ?? 360;
@@ -1572,6 +1653,15 @@ export function buildSwingMetrics(params: {
       ? Math.round(angleScore * 0.45 + smashScore * 0.55)
       : 0;
 
+  const estimatedDistanceFt =
+    ball.exitVelocityMph > 0 && params.dragCoefficient !== undefined
+      ? estimateCarryDistanceFt(ball.exitVelocityMph, ball.launchAngleDeg, {
+          ballDiameterM: params.ballDiameterM,
+          ballMassKg: params.ballMassKg,
+          dragCoefficient: params.dragCoefficient,
+        })
+      : ball.estimatedDistanceFt;
+
   return {
     batSpeedMph: bat.batSpeedMph,
     batSpeedErrorMph: bat.errorMph,
@@ -1580,7 +1670,7 @@ export function buildSwingMetrics(params: {
     launchAngleDeg: ball.launchAngleDeg,
     attackAngleDeg,
     smashFactor,
-    estimatedDistanceFt: ball.estimatedDistanceFt,
+    estimatedDistanceFt,
     battedBallType,
     isSweetSpot: sweetSpot,
     contactQualityScore,
