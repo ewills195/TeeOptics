@@ -12,6 +12,7 @@ import {
   Play,
   ShieldCheck,
   Sparkles,
+  Star,
 } from 'lucide-react';
 import type { OverlaySettings, PlayerProfile, SwingClip } from '../types/baseball';
 import { ReplayCanvas } from './ReplayCanvas';
@@ -32,6 +33,7 @@ interface ReplayAnalyzerProps {
   onOpenHdmi: () => void;
   hydratingClipId?: string | null;
   activeProfile?: PlayerProfile;
+  onToggleFavorite?: (clipId: string) => void;
 }
 
 type ReplayViewMode = '2d' | '3d' | 'split';
@@ -48,6 +50,7 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
   onOpenHdmi,
   hydratingClipId = null,
   activeProfile,
+  onToggleFavorite,
 }) => {
   const activeClip =
     swings.find((s) => s.id === selectedSwingId) ?? swings[swings.length - 1] ?? null;
@@ -278,14 +281,34 @@ export const ReplayAnalyzer: React.FC<ReplayAnalyzerProps> = ({
             })}
           </div>
 
-          <button
-            type="button"
-            onClick={onOpenHdmi}
-            className="min-h-[40px] px-3 py-1.5 rounded-lg bg-[#131A22] border border-[#24303F] text-xs font-medium text-[#F4F7FA] hover:bg-[#1A232E] transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
-          >
-            <Monitor className="w-3.5 h-3.5 text-amber-400" />
-            Send to HDMI Display
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {onToggleFavorite && (
+              <button
+                type="button"
+                onClick={() => onToggleFavorite(activeClip.id)}
+                className={`min-h-[40px] px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors flex items-center gap-1.5 whitespace-nowrap ${
+                  activeClip.isFavorite
+                    ? 'bg-amber-500/15 border-amber-500/50 text-amber-300'
+                    : 'bg-[#131A22] border-[#24303F] text-[#CBD5E1] hover:bg-[#1A232E]'
+                }`}
+              >
+                <Star
+                  className="w-3.5 h-3.5 text-amber-400"
+                  fill={activeClip.isFavorite ? 'currentColor' : 'none'}
+                />
+                {activeClip.isFavorite ? 'Favorited' : 'Favorite'}
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onOpenHdmi}
+              className="min-h-[40px] px-3 py-1.5 rounded-lg bg-[#131A22] border border-[#24303F] text-xs font-medium text-[#F4F7FA] hover:bg-[#1A232E] transition-colors flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <Monitor className="w-3.5 h-3.5 text-amber-400" />
+              Send to HDMI Display
+            </button>
+          </div>
         </div>
 
         {/* Source Provenance, Confidence & 2D/3D View Switcher */}

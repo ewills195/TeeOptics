@@ -167,6 +167,8 @@ export interface SwingClip {
   sourceType?: ClipSourceType;
   /** Original captured frame count (useful when frames are lazily hydrated from IndexedDB) */
   storedFrameCount?: number;
+  /** User-starred favorite swing preserved from rolling video clip pruning */
+  isFavorite?: boolean;
   notes?: string;
 }
 
@@ -274,6 +276,42 @@ export interface TvPrivacySettings {
   includeVideoFrames: boolean;
 }
 
+export type CageLoopPhase = 'place_ball' | 'armed' | 'analyzing' | 'replay_hold' | 'paused';
+
+export type AutoRotateInterval = 'off' | '1' | '3' | '5';
+
+export interface CalibrationPreset {
+  id: string;
+  name: string;
+  createdAtIso: string;
+  teePoint: Point2D;
+  cameraDistanceM: number;
+  pixelsPerMeter: number;
+  handedness: Handedness;
+  launchDirection: 'right' | 'left';
+  scaleReference?: ScaleCalibrationReference | null;
+  cameraRollDeg?: number;
+  ballColorMode?: BallColorMode;
+}
+
+export interface CaptureSessionSettings {
+  replayHoldSec: number; // default 4.5
+  audioMuted: boolean;
+  autoRotateInterval: AutoRotateInterval;
+  derbyMode: boolean;
+  showCvDebugOverlays: boolean;
+}
+
+export interface ClipStorageStats {
+  totalClips: number;
+  favoriteClips: number;
+  regularClips: number;
+  maxRegularClips: number;
+  estimatedBytes: number;
+  quotaBytes: number | null;
+  usageBytes: number | null;
+}
+
 export interface TvLiveStatusPayload {
   classification: ActivityClassification;
   label: string;
@@ -287,6 +325,7 @@ export interface TvLiveStatusPayload {
   teeLocation: HittingSession['teeLocation'];
   updatedAtMs: number;
   cameraSummary?: string;
+  cagePhase?: CageLoopPhase;
 }
 
 export interface TvSessionSnapshotPayload {
@@ -300,6 +339,13 @@ export interface TvSessionSnapshotPayload {
   overlays: OverlaySettings;
   latestClipId: string | null;
   updatedAtMs: number;
+  accentColor?: string;
+  jerseyNumber?: string;
+  sessionSwingCount?: number;
+  personalBestEvMph?: number;
+  isPersonalRecord?: boolean;
+  rotationLabel?: string;
+  derbyMode?: boolean;
 }
 
 export interface TvSyncDiagnostics {

@@ -68,6 +68,32 @@ input[type="range"].telemetry-slider::-webkit-slider-thumb:hover {
   transform: scale(1.15);
 }
 
+@keyframes prBannerSlideIn {
+  0% {
+    transform: translateY(-100%);
+    opacity: 0;
+  }
+  100% {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+@keyframes prShimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.animate-pr-banner {
+  animation: prBannerSlideIn 320ms cubic-bezier(0.16, 1, 0.3, 1) both,
+    prShimmer 3.2s linear infinite;
+  background-size: 200% 100%;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

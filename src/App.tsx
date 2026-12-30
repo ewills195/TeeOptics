@@ -3,6 +3,9 @@ import { BarChart3, Camera, Film, Monitor, Tv, User } from 'lucide-react';
 import type {
   ActivityEvent,
   CalibrationConfig,
+  CalibrationPreset,
+  CaptureSessionSettings,
+  ClipStorageStats,
   HittingSession,
   OverlaySettings,
   PlayerProfile,
@@ -18,7 +21,14 @@ import {
   savePersistedState,
   type PersistedAppState,
 } from './store/storage';
-import { loadClipFrames, saveClipFrames } from './store/clipStorage';
+import {
+  deleteClipFrames,
+  getClipStorageStats,
+  loadClipFrames,
+  pruneOldClipBlobs,
+  saveClipFrames,
+  setClipFavorite,
+} from './store/clipStorage';
 import { computeSessionSummary } from './engine/analytics';
 import {
   formatProfileForTv,
@@ -59,9 +69,17 @@ function isTvModeUrl(): boolean {
   return new URLSearchParams(window.location.search).get('mode') === 'tv';
 }
 
+function getFavoriteClipIds(sessions: HittingSession[]): Set<string> {
+  const ids = new Set<string>();
+  for (const s of sessions) {
+    for (const sw of s.swings) {
+      if (sw.isFavorite) ids.add(sw.id);
+    }
+  }
+  return ids;
+}
+
 export default function App() {
-  // Mount standalone volatile-RAM TV receiver when `?mode=tv` is present
-  // so the Fire TV never reads or writes phone localStorage / IndexedDB.
   if (isTvModeUrl()) {
     return <FireTvReceiver />;
   }
@@ -77,6 +95,8 @@ function PhoneApp() {
   const [hdmiOpen, setHdmiOpen] = useState<boolean>(false);
   const [activityEvents, setActivityEvents] = useState<ActivityEvent[]>([]);
   const [hydratingClipId, setHydratingClipId] = useState<string | null>(null);
+  const [storageStats, setStorageStats] = useState<ClipStorageStats | null>(null);
+  const [hdmiLiveStatus, setHdmiLiveStatus] = useState<TvLiveStatusPayload | null>(null);
 
   // Fire TV real-time encrypted sync state
   const [tvPairOpen, setTvPairOpen] = useState<boolean>(false);
@@ -94,11 +114,24 @@ function PhoneApp() {
 
   const tvSessionRef = useRef<TvSyncSession | null>(null);
   const latestLiveStatusRef = useRef<TvLiveStatusPayload | null>(null);
+  const hdmiOpenRef = useRef(hdmiOpen);
+  hdmiOpenRef.current = hdmiOpen;
+  const appStateRef = useRef(appState);
+  appStateRef.current = appState;
 
-  // Persist profiles, sessions & calibration on change
   useEffect(() => {
     savePersistedState(appState);
   }, [appState]);
+
+  const refreshStorageStats = useCallback(async (sessions?: HittingSession[]) => {
+    const protectedIds = getFavoriteClipIds(sessions ?? appStateRef.current.sessions);
+    const stats = await getClipStorageStats(protectedIds);
+    setStorageStats(stats);
+  }, []);
+
+  useEffect(() => {
+    void refreshStorageStats(appState.sessions);
+  }, [refreshStorageStats]);
 
   const activeProfile = useMemo(
     () =>
@@ -136,7 +169,44 @@ function PhoneApp() {
     [activeSwings],
   );
 
+  const personalBestEvMph = useMemo(() => {
+    let best = 0;
+    for (const s of profileSessions) {
+      for (const sw of s.swings) {
+        if (sw.metrics.exitVelocityMph > best) best = sw.metrics.exitVelocityMph;
+      }
+    }
+    return best;
+  }, [profileSessions]);
+
+  const isLatestClipPr = Boolean(
+    latestClipForHdmi &&
+      latestClipForHdmi.metrics.exitVelocityMph > 0 &&
+      personalBestEvMph > 0 &&
+      latestClipForHdmi.metrics.exitVelocityMph >= personalBestEvMph - 0.05 &&
+      profileSessions.reduce((acc, s) => acc + s.swings.length, 0) >= 2,
+  );
+
+  const rotationLabel = useMemo(() => {
+    if (appState.captureSettings.derbyMode) return 'HR DERBY';
+    if (
+      appState.captureSettings.autoRotateInterval !== 'off' &&
+      appState.profiles.length > 1
+    ) {
+      const curIdx = appState.profiles.findIndex((p) => p.id === activeProfile.id);
+      const next = appState.profiles[(curIdx + 1) % appState.profiles.length];
+      const nextFirst = next.name.trim().split(/\s+/)[0] || next.name;
+      return `AUTO-ROTATE · NEXT: ${nextFirst.toUpperCase()}`;
+    }
+    return undefined;
+  }, [appState.captureSettings, appState.profiles, activeProfile.id]);
+
   const buildTvSnapshot = useCallback((): TvSessionSnapshotPayload => {
+    const accentColor =
+      activeProfile.accentColor ?? (activeProfile.bats === 'LHH' ? '#10B981' : '#38BDF8');
+    const jerseyNumber =
+      activeProfile.jerseyNumber ??
+      String(((activeProfile.name.charCodeAt(0) + activeProfile.name.length) % 88) + 2);
     return {
       profileLabel: formatProfileForTv(activeProfile, tvPrivacy.maskPlayerName),
       bats: activeProfile.bats,
@@ -148,8 +218,27 @@ function PhoneApp() {
       overlays,
       latestClipId: latestClipForHdmi?.id ?? null,
       updatedAtMs: Date.now(),
+      accentColor,
+      jerseyNumber,
+      sessionSwingCount: activeSwings.length,
+      personalBestEvMph,
+      isPersonalRecord: isLatestClipPr,
+      rotationLabel,
+      derbyMode: appState.captureSettings.derbyMode,
     };
-  }, [activeProfile, activeSession, activeSummary, activeSwings, overlays, latestClipForHdmi, tvPrivacy.maskPlayerName]);
+  }, [
+    activeProfile,
+    activeSession,
+    activeSummary,
+    activeSwings,
+    overlays,
+    latestClipForHdmi,
+    tvPrivacy.maskPlayerName,
+    personalBestEvMph,
+    isLatestClipPr,
+    rotationLabel,
+    appState.captureSettings.derbyMode,
+  ]);
 
   const buildTvSnapshotRef = useRef(buildTvSnapshot);
   buildTvSnapshotRef.current = buildTvSnapshot;
@@ -241,12 +330,9 @@ function PhoneApp() {
     setTvDiagnostics(INITIAL_TV_DIAGNOSTICS);
     setTvConnState('disconnected');
     setTvConnDetail('Disconnected from Fire TV.');
-    if (sync) {
-      await sync.disconnect();
-    }
+    if (sync) await sync.disconnect();
   }, []);
 
-  // Auto-pair when opened via TV QR code (`#pair=XXXX-XXXX`), then immediately strip the secret hash
   useEffect(() => {
     const hashCode = parsePairingCodeFromHash(window.location.hash);
     if (!hashCode) return;
@@ -255,24 +341,20 @@ function PhoneApp() {
     void connectToTv(hashCode);
   }, [connectToTv]);
 
-  // Clean up TV sync session on unmount
   useEffect(() => {
     return () => {
       const sync = tvSessionRef.current;
       tvSessionRef.current = null;
-      if (sync) {
-        void sync.disconnect();
-      }
+      if (sync) void sync.disconnect();
     };
   }, []);
 
-  // Push updated session snapshots whenever paired and summary/profile/overlays/privacy change
   useEffect(() => {
     if (tvConnState !== 'paired' || !tvSessionRef.current) return;
     void tvSessionRef.current.sendSession(buildTvSnapshot());
   }, [tvConnState, buildTvSnapshot]);
 
-  // Lazily hydrate real video/camera frames from IndexedDB when selected after a page reload
+  // Lazily hydrate real video/camera frames from IndexedDB
   useEffect(() => {
     const swings = activeSession?.swings ?? [];
     const target =
@@ -310,15 +392,20 @@ function PhoneApp() {
     (
       state: PersistedAppState,
       teeLocation: HittingSession['teeLocation'] = 'Middle',
+      profileIdOverride?: string,
     ): { nextState: PersistedAppState; sessionId: string } => {
+      const targetProfileId = profileIdOverride ?? state.activeProfileId;
       const existing = state.sessions.find(
-        (s) => s.id === state.activeSessionId && s.profileId === state.activeProfileId && !s.endedAtIso,
+        (s) =>
+          (profileIdOverride ? true : s.id === state.activeSessionId) &&
+          s.profileId === targetProfileId &&
+          !s.endedAtIso,
       );
       if (existing) return { nextState: state, sessionId: existing.id };
 
       const newSession: HittingSession = {
-        id: `sess-${Date.now()}`,
-        profileId: state.activeProfileId,
+        id: `sess-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        profileId: targetProfileId,
         startedAtIso: new Date().toISOString(),
         endedAtIso: null,
         label: `${teeLocation} Tee Session`,
@@ -331,7 +418,8 @@ function PhoneApp() {
         nextState: {
           ...state,
           sessions: [...state.sessions, newSession],
-          activeSessionId: newSession.id,
+          activeSessionId:
+            targetProfileId === state.activeProfileId ? newSession.id : state.activeSessionId,
         },
         sessionId: newSession.id,
       };
@@ -350,7 +438,11 @@ function PhoneApp() {
         (clip.sourceType === 'camera' || clip.sourceType === 'video') &&
         clip.frames.length > 0
       ) {
-        void saveClipFrames(clip.id, clip.frames);
+        const protectedIds = getFavoriteClipIds(appStateRef.current.sessions);
+        void saveClipFrames(clip.id, clip.frames, {
+          isFavorite: clip.isFavorite,
+          protectedClipIds: protectedIds,
+        }).then(() => refreshStorageStats());
       }
       setAppState((prev) => {
         const { nextState, sessionId } = ensureActiveSession(prev);
@@ -366,7 +458,7 @@ function PhoneApp() {
         return { ...nextState, sessions };
       });
     },
-    [ensureActiveSession],
+    [ensureActiveSession, refreshStorageStats],
   );
 
   useEffect(() => {
@@ -382,15 +474,16 @@ function PhoneApp() {
     (clipId: string) => {
       setSelectedSwingId(clipId);
       const found = activeSwings.find((s) => s.id === clipId);
-      if (found) {
-        pushClipToTv(found);
-      }
+      if (found) pushClipToTv(found);
     },
     [activeSwings, pushClipToTv],
   );
 
   const handleLiveStatusChange = useCallback((status: TvLiveStatusPayload) => {
     latestLiveStatusRef.current = status;
+    if (hdmiOpenRef.current) {
+      setHdmiLiveStatus(status);
+    }
     const sync = tvSessionRef.current;
     if (sync && sync.getState() === 'paired') {
       void sync.sendStatus(status);
@@ -409,9 +502,190 @@ function PhoneApp() {
     }));
   }, []);
 
+  const handleDiscardSwing = useCallback(
+    (clipId: string): { clip: SwingClip; sessionId: string } | null => {
+      const cur = appStateRef.current;
+      const sess = cur.sessions.find((s) => s.id === cur.activeSessionId);
+      const target = sess?.swings.find((sw) => sw.id === clipId);
+      if (!sess || !target) return null;
+
+      setAppState((prev) => ({
+        ...prev,
+        sessions: prev.sessions.map((s) =>
+          s.id === sess.id
+            ? {
+                ...s,
+                swings: s.swings
+                  .filter((sw) => sw.id !== clipId)
+                  .map((sw, idx) => ({ ...sw, swingNumber: idx + 1 })),
+              }
+            : s,
+        ),
+      }));
+      setSelectedSwingId((curId) => (curId === clipId ? null : curId));
+      return { clip: target, sessionId: sess.id };
+    },
+    [],
+  );
+
+  const handleCommitDiscardClip = useCallback(
+    (clipId: string) => {
+      void deleteClipFrames(clipId).then(() => refreshStorageStats());
+    },
+    [refreshStorageStats],
+  );
+
+  const handleRestoreSwing = useCallback((clip: SwingClip, sessionId: string) => {
+    setAppState((prev) => ({
+      ...prev,
+      sessions: prev.sessions.map((s) =>
+        s.id === sessionId
+          ? {
+              ...s,
+              swings: [...s.swings, clip].map((sw, idx) => ({
+                ...sw,
+                swingNumber: idx + 1,
+              })),
+            }
+          : s,
+      ),
+    }));
+    setSelectedSwingId(clip.id);
+  }, []);
+
+  const handleReassignLastSwing = useCallback((): {
+    swingNumber: number;
+    targetProfileName: string;
+  } | null => {
+    const cur = appStateRef.current;
+    if (cur.profiles.length <= 1) return null;
+    const srcSession = cur.sessions.find((s) => s.id === cur.activeSessionId);
+    if (!srcSession || srcSession.swings.length === 0) return null;
+    const movedClip = srcSession.swings[srcSession.swings.length - 1];
+    const curIdx = cur.profiles.findIndex((p) => p.id === cur.activeProfileId);
+    const targetProfile = cur.profiles[(curIdx + 1) % cur.profiles.length];
+
+    setAppState((prev) => {
+      const { nextState, sessionId: targetSessionId } = ensureActiveSession(
+        prev,
+        srcSession.teeLocation,
+        targetProfile.id,
+      );
+      const nextSessions = nextState.sessions.map((s) => {
+        if (s.id === srcSession.id) {
+          return {
+            ...s,
+            swings: s.swings
+              .filter((sw) => sw.id !== movedClip.id)
+              .map((sw, idx) => ({ ...sw, swingNumber: idx + 1 })),
+          };
+        }
+        if (s.id === targetSessionId) {
+          const nextNum = s.swings.length + 1;
+          return {
+            ...s,
+            swings: [...s.swings, { ...movedClip, swingNumber: nextNum }],
+          };
+        }
+        return s;
+      });
+      return { ...nextState, sessions: nextSessions };
+    });
+
+    setSelectedSwingId((id) => (id === movedClip.id ? null : id));
+    return {
+      swingNumber: movedClip.swingNumber,
+      targetProfileName: targetProfile.name,
+    };
+  }, [ensureActiveSession]);
+
+  const handleToggleFavoriteSwing = useCallback(
+    (clipId: string) => {
+      let nextVal = false;
+      setAppState((prev) => {
+        const nextSessions = prev.sessions.map((s) => ({
+          ...s,
+          swings: s.swings.map((sw) => {
+            if (sw.id !== clipId) return sw;
+            nextVal = !sw.isFavorite;
+            return { ...sw, isFavorite: nextVal };
+          }),
+        }));
+        void setClipFavorite(clipId, nextVal).then(() =>
+          refreshStorageStats(nextSessions),
+        );
+        return { ...prev, sessions: nextSessions };
+      });
+    },
+    [refreshStorageStats],
+  );
+
+  const handlePruneOldClips = useCallback(async () => {
+    const protectedIds = getFavoriteClipIds(appStateRef.current.sessions);
+    const res = await pruneOldClipBlobs({
+      keepNewestRegular: 0,
+      protectedClipIds: protectedIds,
+    });
+    await refreshStorageStats();
+    return res;
+  }, [refreshStorageStats]);
+
   const handleUpdateCalibration = useCallback((next: CalibrationConfig) => {
     setAppState((prev) => ({ ...prev, calibration: next }));
   }, []);
+
+  const handleSaveCalibrationPreset = useCallback(
+    (name: string, config: CalibrationConfig) => {
+      const cleanName = name.trim() || 'Basement Cage';
+      setAppState((prev) => {
+        const existingIdx = prev.calibrationPresets.findIndex(
+          (p) => p.name.toLowerCase() === cleanName.toLowerCase(),
+        );
+        const entry: CalibrationPreset = {
+          id:
+            existingIdx >= 0
+              ? prev.calibrationPresets[existingIdx].id
+              : `preset-${Date.now()}`,
+          name: cleanName,
+          createdAtIso: new Date().toISOString(),
+          teePoint: { ...config.teePoint },
+          cameraDistanceM: config.cameraDistanceM,
+          pixelsPerMeter: config.pixelsPerMeter,
+          handedness: config.handedness,
+          launchDirection: config.launchDirection,
+          scaleReference: config.scaleReference ?? null,
+          cameraRollDeg: config.cameraRollDeg ?? 0,
+          ballColorMode: config.ballColorMode,
+        };
+        const nextPresets =
+          existingIdx >= 0
+            ? prev.calibrationPresets.map((p, i) => (i === existingIdx ? entry : p))
+            : [...prev.calibrationPresets, entry];
+        return { ...prev, calibrationPresets: nextPresets };
+      });
+    },
+    [],
+  );
+
+  const handleDeleteCalibrationPreset = useCallback((presetId: string) => {
+    setAppState((prev) => {
+      if (prev.calibrationPresets.length <= 1) return prev;
+      return {
+        ...prev,
+        calibrationPresets: prev.calibrationPresets.filter((p) => p.id !== presetId),
+      };
+    });
+  }, []);
+
+  const handleUpdateCaptureSettings = useCallback(
+    (patch: Partial<CaptureSessionSettings>) => {
+      setAppState((prev) => ({
+        ...prev,
+        captureSettings: { ...prev.captureSettings, ...patch },
+      }));
+    },
+    [],
+  );
 
   const handleUpdateTeeLocation = useCallback(
     (teeLocation: HittingSession['teeLocation']) => {
@@ -577,10 +851,9 @@ function PhoneApp() {
 
   return (
     <div className="min-h-dvh bg-[#0B0F14] text-[#F4F7FA] flex flex-col">
-      {/* Strictly 3-Zone Top Bar (52px mobile / 60px desktop) */}
+      {/* Strictly 3-Zone Top Bar */}
       <header className="sticky top-0 z-30 h-[52px] md:h-[60px] bg-[#0B0F14]/95 backdrop-blur-md border-b border-[#24303F]">
         <div className="max-w-7xl mx-auto h-full px-3 sm:px-6 flex items-center justify-between gap-3 sm:gap-8">
-          {/* Zone 1: Single text element wordmark */}
           <button
             type="button"
             onClick={() => setActiveTab('capture')}
@@ -589,7 +862,6 @@ function PhoneApp() {
             TeeOptics
           </button>
 
-          {/* Zone 2: 4 clean single-line navigation links */}
           <nav
             aria-label="Primary navigation"
             className="hidden md:flex items-center gap-7 text-sm font-medium"
@@ -614,7 +886,6 @@ function PhoneApp() {
             })}
           </nav>
 
-          {/* Zone 3: Fire TV Live Pairing + HDMI External Display Output */}
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
@@ -632,7 +903,10 @@ function PhoneApp() {
 
             <button
               type="button"
-              onClick={() => setHdmiOpen(true)}
+              onClick={() => {
+                setHdmiLiveStatus(latestLiveStatusRef.current);
+                setHdmiOpen(true);
+              }}
               className="min-h-[38px] md:min-h-[40px] px-2.5 sm:px-4 rounded-xl bg-amber-500 text-[#0B0F14] text-xs font-semibold hover:bg-amber-400 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <Monitor className="w-3.5 h-3.5 shrink-0" />
@@ -644,26 +918,44 @@ function PhoneApp() {
       </header>
 
       {/* Main Workspace */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-5 sm:py-6 pb-24 md:pb-10">
+      <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-4 sm:py-6 pb-24 md:pb-10">
         {activeTab === 'capture' && (
           <CaptureStudio
             activeProfile={activeProfile}
+            profiles={appState.profiles}
             calibration={appState.calibration}
+            calibrationPresets={appState.calibrationPresets}
+            captureSettings={appState.captureSettings}
+            overlays={overlays}
+            personalBestEvMph={personalBestEvMph}
+            storageStats={storageStats}
             onUpdateCalibration={handleUpdateCalibration}
+            onSaveCalibrationPreset={handleSaveCalibrationPreset}
+            onDeleteCalibrationPreset={handleDeleteCalibrationPreset}
+            onUpdateCaptureSettings={handleUpdateCaptureSettings}
             sessionSwings={activeSwings}
             activityEvents={activityEvents}
             onSwingCaptured={handleSwingCaptured}
             onNonSwingEvent={handleNonSwingEvent}
+            onDiscardSwing={handleDiscardSwing}
+            onCommitDiscardClip={handleCommitDiscardClip}
+            onRestoreSwing={handleRestoreSwing}
+            onReassignLastSwing={handleReassignLastSwing}
+            onToggleFavoriteSwing={handleToggleFavoriteSwing}
+            onSwitchProfile={handleSwitchProfile}
             onSelectSwingForReplay={(clipId) => {
               handleSelectSwing(clipId);
               setActiveTab('replay');
             }}
             onUpdateTeeLocation={handleUpdateTeeLocation}
             onStartNewSession={(loc) => handleStartNewSession(loc)}
+            onPruneOldClips={handlePruneOldClips}
             teeLocation={activeSession?.teeLocation ?? 'Middle'}
             onLiveStatusChange={handleLiveStatusChange}
             tvPaired={tvPaired}
             onOpenTvPair={() => setTvPairOpen(true)}
+            shortcutsDisabled={hdmiOpen || tvPairOpen}
+            disableEmbedded3D={hdmiOpen}
           />
         )}
 
@@ -674,9 +966,13 @@ function PhoneApp() {
             onSelectSwing={handleSelectSwing}
             overlays={overlays}
             onUpdateOverlays={setOverlays}
-            onOpenHdmi={() => setHdmiOpen(true)}
+            onOpenHdmi={() => {
+              setHdmiLiveStatus(latestLiveStatusRef.current);
+              setHdmiOpen(true);
+            }}
             hydratingClipId={hydratingClipId}
             activeProfile={activeProfile}
+            onToggleFavorite={handleToggleFavoriteSwing}
           />
         )}
 
@@ -703,6 +999,8 @@ function PhoneApp() {
             profiles={appState.profiles}
             activeProfileId={activeProfile.id}
             sessions={appState.sessions}
+            storageStats={storageStats}
+            onPruneOldClips={handlePruneOldClips}
             onSwitchProfile={handleSwitchProfile}
             onCreateProfile={handleCreateProfile}
             onDeleteProfile={handleDeleteProfile}
@@ -714,7 +1012,7 @@ function PhoneApp() {
         )}
       </main>
 
-      {/* Mobile Fixed Bottom Tab Bar (60px height; combined sticky with 52px header = 112px / 844px = 13.2% < 15% cap) */}
+      {/* Mobile Fixed Bottom Tab Bar */}
       <nav
         aria-label="Mobile navigation"
         className="md:hidden fixed bottom-0 left-0 right-0 z-30 h-[60px] bg-[#0B0F14]/95 backdrop-blur-md border-t border-[#24303F] grid grid-cols-4 items-center pb-safe"
@@ -739,14 +1037,18 @@ function PhoneApp() {
         })}
       </nav>
 
-      {/* Full-Screen HDMI External Display Broadcast Overlay */}
+      {/* Full-Screen HDMI 10-Foot Broadcast Display Overlay */}
       {hdmiOpen && (
         <HdmiDisplayOverlay
           profile={activeProfile}
           clip={latestClipForHdmi}
           sessionSummary={activeSummary}
-          recentExitVelos={activeSwings.map((s) => s.metrics.exitVelocityMph)}
           overlays={overlays}
+          liveStatus={hdmiLiveStatus}
+          isPersonalRecord={isLatestClipPr}
+          rotationLabel={rotationLabel}
+          derbyMode={appState.captureSettings.derbyMode}
+          sessionSwingCount={activeSwings.length}
           onClose={() => setHdmiOpen(false)}
         />
       )}

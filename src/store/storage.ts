@@ -1,5 +1,7 @@
 import type {
   CalibrationConfig,
+  CalibrationPreset,
+  CaptureSessionSettings,
   HittingSession,
   PlayerProfile,
   SwingClip,
@@ -21,6 +23,8 @@ export interface PersistedAppState {
   sessions: HittingSession[];
   activeSessionId: string;
   calibration: CalibrationConfig;
+  calibrationPresets: CalibrationPreset[];
+  captureSettings: CaptureSessionSettings;
 }
 
 export const DEFAULT_CALIBRATION: CalibrationConfig = {
@@ -34,6 +38,30 @@ export const DEFAULT_CALIBRATION: CalibrationConfig = {
   scaleReference: null,
   rollingShutterReadoutMs: 12,
 };
+
+export const DEFAULT_CAPTURE_SETTINGS: CaptureSessionSettings = {
+  replayHoldSec: 4.5,
+  audioMuted: false,
+  autoRotateInterval: 'off',
+  derbyMode: false,
+  showCvDebugOverlays: false,
+};
+
+export const DEFAULT_CALIBRATION_PRESETS: CalibrationPreset[] = [
+  {
+    id: 'preset-basement-cage',
+    name: 'Basement Cage',
+    createdAtIso: '2026-11-01T16:00:00.000Z',
+    teePoint: { ...DEFAULT_CALIBRATION.teePoint },
+    cameraDistanceM: DEFAULT_CALIBRATION.cameraDistanceM,
+    pixelsPerMeter: DEFAULT_CALIBRATION.pixelsPerMeter,
+    handedness: DEFAULT_CALIBRATION.handedness,
+    launchDirection: DEFAULT_CALIBRATION.launchDirection,
+    scaleReference: null,
+    cameraRollDeg: 0,
+    ballColorMode: 'white',
+  },
+];
 
 function makeHistoricalSwing(
   id: string,
@@ -224,6 +252,8 @@ export function createSeedState(): PersistedAppState {
     sessions,
     activeSessionId: 'sess-maya-active',
     calibration: DEFAULT_CALIBRATION,
+    calibrationPresets: DEFAULT_CALIBRATION_PRESETS.map((p) => ({ ...p, teePoint: { ...p.teePoint } })),
+    captureSettings: { ...DEFAULT_CAPTURE_SETTINGS },
   };
 }
 
@@ -232,11 +262,26 @@ export function loadPersistedState(): PersistedAppState {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return createSeedState();
-    const parsed = JSON.parse(raw) as PersistedAppState;
+    const parsed = JSON.parse(raw) as Partial<PersistedAppState>;
     if (!parsed || !Array.isArray(parsed.profiles) || parsed.profiles.length === 0) {
       return createSeedState();
     }
-    return parsed;
+    const seed = createSeedState();
+    return {
+      profiles: parsed.profiles,
+      activeProfileId: parsed.activeProfileId ?? parsed.profiles[0].id,
+      sessions: Array.isArray(parsed.sessions) ? parsed.sessions : seed.sessions,
+      activeSessionId: parsed.activeSessionId ?? seed.activeSessionId,
+      calibration: parsed.calibration ?? DEFAULT_CALIBRATION,
+      calibrationPresets:
+        Array.isArray(parsed.calibrationPresets) && parsed.calibrationPresets.length > 0
+          ? parsed.calibrationPresets
+          : seed.calibrationPresets,
+      captureSettings: {
+        ...DEFAULT_CAPTURE_SETTINGS,
+        ...(parsed.captureSettings ?? {}),
+      },
+    };
   } catch {
     return createSeedState();
   }

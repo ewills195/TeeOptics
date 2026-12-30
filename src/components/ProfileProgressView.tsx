@@ -1,6 +1,11 @@
 import React, { useMemo, useState } from 'react';
-import { Trash2, UserPlus } from 'lucide-react';
-import type { Handedness, HittingSession, PlayerProfile } from '../types/baseball';
+import { HardDrive, Trash2, UserPlus } from 'lucide-react';
+import type {
+  ClipStorageStats,
+  Handedness,
+  HittingSession,
+  PlayerProfile,
+} from '../types/baseball';
 import { computeProfileProgress } from '../engine/analytics';
 import { getFrameRateAssessment } from '../engine/physics';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -9,6 +14,8 @@ interface ProfileProgressViewProps {
   profiles: PlayerProfile[];
   activeProfileId: string;
   sessions: HittingSession[];
+  storageStats?: ClipStorageStats | null;
+  onPruneOldClips?: () => Promise<{ deletedCount: number; freedBytes: number }>;
   onSwitchProfile: (profileId: string) => void;
   onCreateProfile: (profile: Omit<PlayerProfile, 'id' | 'createdAtIso'>) => void;
   onDeleteProfile: (profileId: string) => void;
@@ -19,11 +26,15 @@ export const ProfileProgressView: React.FC<ProfileProgressViewProps> = ({
   profiles,
   activeProfileId,
   sessions,
+  storageStats = null,
+  onPruneOldClips,
   onSwitchProfile,
   onCreateProfile,
   onDeleteProfile,
   onOpenSessionReport,
 }) => {
+  const [pruning, setPruning] = useState(false);
+  const [pruneNotice, setPruneNotice] = useState<string | null>(null);
   const [showNewForm, setShowNewForm] = useState(false);
   const [name, setName] = useState('');
   const [bats, setBats] = useState<Handedness>('RHH');
@@ -508,6 +519,90 @@ export const ProfileProgressView: React.FC<ProfileProgressViewProps> = ({
             </tbody>
           </table>
         </div>
+      </section>
+
+      {/* Device & Video Clip Storage Guard */}
+      <section
+        data-testid="storage-guard-card"
+        className="p-6 rounded-2xl bg-[#131A22] border border-[#24303F] space-y-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <HardDrive className="w-5 h-5 text-sky-400 shrink-0" />
+            <div>
+              <h2 className="text-base font-semibold text-[#F4F7FA]">
+                Device Video Clip Storage Guard
+              </h2>
+              <p className="text-xs text-[#8FA1B3]">
+                Rolling cap keeps raw slow-mo video blobs for the newest{' '}
+                {storageStats?.maxRegularClips ?? 30} swings plus all starred ★ Favorites. Numeric swing history is kept forever.
+              </p>
+            </div>
+          </div>
+
+          {onPruneOldClips && (
+            <button
+              type="button"
+              disabled={pruning}
+              onClick={async () => {
+                setPruning(true);
+                setPruneNotice(null);
+                try {
+                  const res = await onPruneOldClips();
+                  const mb = (res.freedBytes / (1024 * 1024)).toFixed(1);
+                  setPruneNotice(
+                    res.deletedCount === 0
+                      ? 'Storage is clean — no old non-favorite clips to prune.'
+                      : `Pruned ${res.deletedCount} clip${res.deletedCount === 1 ? '' : 's'}, freed ${mb} MB. Favorites & metrics preserved.`,
+                  );
+                } finally {
+                  setPruning(false);
+                }
+              }}
+              className="min-h-[42px] px-4 rounded-xl bg-[#0B0F14] border border-[#24303F] text-xs font-semibold text-[#F4F7FA] hover:border-rose-500/50 hover:text-rose-300 disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <Trash2 className="w-4 h-4" />
+              {pruning ? 'Pruning…' : 'Prune Old Clips'}
+            </button>
+          )}
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-xs font-mono-tabular text-[#CBD5E1]">
+            <span>
+              {storageStats?.regularClips ?? 0} / {storageStats?.maxRegularClips ?? 30} rolling clips
+              {storageStats && storageStats.favoriteClips > 0
+                ? ` · ${storageStats.favoriteClips} ★ favorites`
+                : ''}
+            </span>
+            <span>
+              {((storageStats?.estimatedBytes ?? 0) / (1024 * 1024)).toFixed(1)} MB cached
+              {storageStats?.quotaBytes
+                ? ` / ${(storageStats.quotaBytes / (1024 * 1024 * 1024)).toFixed(1)} GB device quota`
+                : ''}
+            </span>
+          </div>
+
+          <div className="h-2.5 w-full rounded-full bg-[#0B0F14] border border-[#24303F] overflow-hidden">
+            {(() => {
+              const reg = storageStats?.regularClips ?? 0;
+              const cap = Math.max(1, storageStats?.maxRegularClips ?? 30);
+              const pct = Math.min(100, Math.round((reg / cap) * 100));
+              return (
+                <div
+                  className={`h-full transition-all ${
+                    pct >= 90 ? 'bg-rose-400' : pct >= 65 ? 'bg-amber-400' : 'bg-emerald-400'
+                  }`}
+                  style={{ width: `${Math.max(3, pct)}%` }}
+                />
+              );
+            })()}
+          </div>
+        </div>
+
+        {pruneNotice && (
+          <p className="text-xs font-medium text-emerald-300">{pruneNotice}</p>
+        )}
       </section>
     </div>
   );

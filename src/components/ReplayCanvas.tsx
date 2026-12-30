@@ -181,6 +181,41 @@ export const ReplayCanvas: React.FC<ReplayCanvasProps> = ({
         ctx.fillStyle = clip.metrics.isSweetSpot ? '#10B981' : '#F59E0B';
         ctx.fill();
 
+        // Dashed tracked ball-path arc & high-contrast dots (extra readable on 10-ft TV/HDMI)
+        if (clip.ballTrail && clip.ballTrail.length >= 2) {
+          ctx.save();
+          ctx.strokeStyle = clip.metrics.isSweetSpot
+            ? 'rgba(16, 185, 129, 0.72)'
+            : 'rgba(34, 211, 238, 0.72)';
+          ctx.lineWidth = isHdmi ? 2.5 : 2;
+          ctx.setLineDash([5, 5]);
+          ctx.beginPath();
+          clip.ballTrail.forEach((pt, idx) => {
+            const px = pt.x * width;
+            const py = pt.y * height;
+            if (idx === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          });
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          clip.ballTrail.forEach((pt, idx) => {
+            const px = pt.x * width;
+            const py = pt.y * height;
+            const outerR = isHdmi ? 6 : 4;
+            const innerR = isHdmi ? 2.8 : 2;
+            ctx.fillStyle = idx === 0 ? '#F59E0B' : clip.metrics.isSweetSpot ? '#10B981' : '#22D3EE';
+            ctx.beginPath();
+            ctx.arc(px, py, outerR, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillStyle = '#F8FAFC';
+            ctx.beginPath();
+            ctx.arc(px, py, innerR, 0, Math.PI * 2);
+            ctx.fill();
+          });
+          ctx.restore();
+        }
+
         ctx.font = `600 ${isHdmi ? 16 : 12}px "JetBrains Mono", monospace`;
         const textX = Math.max(12, Math.min(width - 140, endX - (dir === 1 ? 60 : -10)));
         const textY = Math.max(24, Math.min(height - 20, endY - 10));
